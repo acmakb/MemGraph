@@ -1,7 +1,7 @@
 [project]
 name = "memgraph"
-version = "2.0.0"
-description = "LangGraph-based Long-Term Memory Multi-Agent Personal Assistant"
+version = "3.0.0"
+description = "LangGraph + GraphRAG Long-Term Memory Multi-Agent Personal Assistant"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [

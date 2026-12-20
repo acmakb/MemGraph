@@ -1,5 +1,5 @@
 import { useEffect } from 'react'
-import './ModelDialog.css'
+import '../features/settings/ModelDialog.css'
 
 interface Props {
   title: string

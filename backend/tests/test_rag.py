@@ -9,9 +9,9 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 os.environ["MEMGRAPH_DISABLE_EXTERNAL_INFRA"] = "1"
 os.environ["MEMGRAPH_DISABLE_EMBEDDING"] = "1"
 
-from agent_graph import MemoryGovernanceGraph  # noqa: E402
-from database import DatabaseManager  # noqa: E402
-from memory_manager import EmotionType, MemoryCategory, MemoryManager  # noqa: E402
+from app.agent.graph import MemoryGovernanceGraph  # noqa: E402
+from app.infra.database import DatabaseManager  # noqa: E402
+from app.memory.manager import EmotionType, MemoryCategory, MemoryManager  # noqa: E402
 
 
 class TestHybridRAGAndLifecycle:
@@ -111,7 +111,7 @@ class TestHybridRAGAndLifecycle:
             assert len(mm.list_memories("u1")) == 1  # unchanged
 
     def test_eval_benchmark_runs_cleanly(self):
-        from eval_memory import run_benchmark
+        from app.evaluation.eval_memory import run_benchmark
 
         report = run_benchmark(k=5, with_embeddings=False)
         assert report["dataset_cases"] == 40

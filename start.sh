@@ -37,7 +37,7 @@ if [ ! -d "frontend/node_modules" ]; then
 fi
 
 echo "[4/4] Starting MemGraph Backend (8000) and Frontend (3000)..."
-uv run --directory backend uvicorn server:app --host 127.0.0.1 --port 8000 --reload &
+uv run --directory backend uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload &
 BACKEND_PID=$!
 (cd frontend && npm run dev) &
 FRONTEND_PID=$!

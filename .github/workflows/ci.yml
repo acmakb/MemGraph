@@ -37,7 +37,7 @@ jobs:
         run: uv run pytest backend/tests/ -v
 
       - name: Verify offline RAG eval
-        run: uv run python backend/eval_memory.py --k 5
+        run: uv run --directory backend python -m app.evaluation.eval_memory --k 5
 
   frontend:
     name: Frontend Lint, Build & Test

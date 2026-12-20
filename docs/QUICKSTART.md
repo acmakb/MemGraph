@@ -98,8 +98,8 @@ docker compose down -v
 # 自动创建 .venv 并按 uv.lock 精确同步依赖（包含开发工具）
 uv sync
 
-# 启动后端（自动使用项目 .venv，无需手动激活环境）
-uv run --directory backend uvicorn server:app --host 127.0.0.1 --port 8000 --reload
+# 启动后端（自动使用项目 .venv，无需手动激活环境；也兼容 uvicorn server:app）
+uv run --directory backend uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload
 ```
 
 验证后端与基础设施连接状态：访问 `http://127.0.0.1:8000/api/health` 或 Swagger 文档 `http://127.0.0.1:8000/docs`。
@@ -141,7 +141,7 @@ MemGraph 通过 `FastMCP` 将长期记忆、用户档案、持久化待办、待
 
 ```powershell
 cd <path-to-MemGraph>
-uv run python backend/mcp_server.py
+uv run --directory backend python -m app.mcp.server
 ```
 
 在支持 MCP 的客户端（如 Claude Desktop / Cursor / Antigravity）中添加 stdio 配置示例：
@@ -151,7 +151,7 @@ uv run python backend/mcp_server.py
   "mcpServers": {
     "memgraph-memory": {
       "command": "uv",
-      "args": ["run", "--directory", "/path/to/MemGraph", "python", "backend/mcp_server.py"]
+      "args": ["run", "--directory", "/path/to/MemGraph/backend", "python", "-m", "app.mcp.server"]
     }
   }
 }
@@ -179,19 +179,19 @@ uv run python backend/mcp_server.py
 
 ```powershell
 # 离线 BM25 / Hybrid 评测
-uv run python backend/eval_memory.py --k 5
+uv run --directory backend python -m app.evaluation.eval_memory --k 5
 
 # 开启真实 Embedding 对比 5 种检索模式，并更新 docs/eval_report.md 与前端评测看板快照
-uv run python backend/eval_memory.py --k 5 --with-embeddings --markdown docs/eval_report.md --save-latest
+uv run --directory backend python -m app.evaluation.eval_memory --k 5 --with-embeddings --markdown ../docs/eval_report.md --save-latest
 
 # 追加 LLM-as-a-Judge（Context Precision / Recall / Faithfulness）
-uv run python backend/eval_memory.py --k 5 --with-embeddings --llm-judge --judge-sample 10 --markdown docs/eval_report.md --save-latest
+uv run --directory backend python -m app.evaluation.eval_memory --k 5 --with-embeddings --llm-judge --judge-sample 10 --markdown ../docs/eval_report.md --save-latest
 ```
 
 ### 2. 前后端代码检查与测试
 
 ```powershell
-# 后端 Lint + 37 个单元测试与集成测试
+# 后端 Lint + 38 个单元测试与集成测试
 uv run ruff check backend
 uv run pytest backend/tests/ -v
 

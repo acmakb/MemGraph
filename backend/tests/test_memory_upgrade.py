@@ -9,13 +9,13 @@ from datetime import datetime, timedelta
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 os.environ["MEMGRAPH_DISABLE_EXTERNAL_INFRA"] = "1"
 
-from conversation_store import ConversationStore  # noqa: E402
-from database import DatabaseManager  # noqa: E402
-from memory_layer import MemoryLayer  # noqa: E402
-from temporal_metadata import TemporalExtractor  # noqa: E402
-from todo_store import TodoStore  # noqa: E402
-from user_profile import ProfileManager, UserProfile  # noqa: E402
-from working_memory import WorkingMemoryStore  # noqa: E402
+from app.infra.database import DatabaseManager  # noqa: E402
+from app.memory.layers import MemoryLayer  # noqa: E402
+from app.memory.temporal import TemporalExtractor  # noqa: E402
+from app.memory.user_profile import ProfileManager, UserProfile  # noqa: E402
+from app.memory.working_memory import WorkingMemoryStore  # noqa: E402
+from app.repositories.conversation import ConversationStore  # noqa: E402
+from app.repositories.todo import TodoStore  # noqa: E402
 
 
 class TestNormalizedStorageRepositories:

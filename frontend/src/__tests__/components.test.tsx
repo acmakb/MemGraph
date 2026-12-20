@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { render } from '@testing-library/react'
 import App from '../App'
-import KnowledgeGraphView from '../components/KnowledgeGraphView'
+import KnowledgeGraphView from '../features/memory/KnowledgeGraphView'
 
 const originalFetch = globalThis.fetch
 

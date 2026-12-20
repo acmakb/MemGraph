@@ -61,7 +61,7 @@ if not exist "frontend\node_modules" (
 )
 
 echo [4/4] Starting MemGraph Backend (8000) and Frontend (3000)...
-start "MemGraph Backend" /d "%~dp0" cmd /k uv run --directory backend uvicorn server:app --host 127.0.0.1 --port 8000 --reload
+start "MemGraph Backend" /d "%~dp0" cmd /k uv run --directory backend uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload
 start "MemGraph Frontend" /d "%~dp0frontend" cmd /k npm run dev
 
 echo.

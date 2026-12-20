@@ -9,7 +9,7 @@ os.environ["MEMGRAPH_DISABLE_EXTERNAL_INFRA"] = "1"
 
 
 class TestEbbinghausCurve:
-    from memory_manager import EbbinghausCurve, MemoryItem
+    from app.memory.manager import EbbinghausCurve, MemoryItem
 
     def test_retention_rate_fresh_and_decay(self):
         now = time.time()
@@ -40,7 +40,7 @@ class TestEbbinghausCurve:
 
 class TestRetrieverPrimitives:
     def test_bm25_chinese_and_english(self):
-        from retriever import BM25Retriever
+        from app.memory.retriever import BM25Retriever
 
         docs = [
             ("d1", "用户在南京读计算机研究生，熟悉 FastAPI 和 LangGraph"),
@@ -53,7 +53,7 @@ class TestRetrieverPrimitives:
         assert hits[0][1] == "d1"
 
     def test_rrf_fusion_boosts_consensus(self):
-        from retriever import rrf_fuse
+        from app.memory.retriever import rrf_fuse
 
         scores = rrf_fuse([["a", "b", "c"], ["b", "a", "d"]], k=60)
         assert scores["a"] == scores["b"]
@@ -63,7 +63,7 @@ class TestRetrieverPrimitives:
 
 class TestSensitivityGuard:
     def test_detects_phone_and_credentials(self):
-        from sensitivity_guard import detect_sensitivity
+        from app.memory.sensitivity import detect_sensitivity
 
         res_phone = detect_sensitivity("我的手机号是 13800138000")
         assert res_phone.is_sensitive is True
@@ -78,7 +78,7 @@ class TestSensitivityGuard:
         assert res_addr.sensitivity_type == "address"
 
     def test_normal_memory_passes(self):
-        from sensitivity_guard import detect_sensitivity
+        from app.memory.sensitivity import detect_sensitivity
 
         res = detect_sensitivity("用户喜欢在周末写 Python 代码和打羽毛球")
         assert res.is_sensitive is False
@@ -86,7 +86,7 @@ class TestSensitivityGuard:
 
 class TestProviderAndModelConfig:
     def test_provider_detection(self):
-        from model_config import detect_provider
+        from app.core.model_config import detect_provider
 
         assert detect_provider("deepseek-chat", "https://api.deepseek.com/v1") == "deepseek"
         assert detect_provider("gpt-4o", "https://api.openai.com/v1") == "openai"
@@ -96,7 +96,7 @@ class TestProviderAndModelConfig:
         assert detect_provider("custom-model", "https://example.com/v1") == "other"
 
     def test_model_profile_prefix_match(self):
-        from model_config import get_model_profile
+        from app.core.model_config import get_model_profile
 
         assert "extra_body" in get_model_profile("deepseek-v4-flash")
         assert get_model_profile("unknown-xyz-model") == {}
@@ -104,13 +104,13 @@ class TestProviderAndModelConfig:
 
 class TestEmotionAndMemoryItem:
     def test_emotion_context_flip(self):
-        from memory_manager import EmotionAnalyzer, EmotionType
+        from app.memory.manager import EmotionAnalyzer, EmotionType
 
         emo, _ = EmotionAnalyzer.analyze("我一直很喜欢她但是表白被拒绝了")
         assert emo == EmotionType.SAD
 
     def test_memory_item_roundtrip(self):
-        from memory_manager import EmotionType, MemoryCategory, MemoryItem
+        from app.memory.manager import EmotionType, MemoryCategory, MemoryItem
 
         item = MemoryItem(
             id="m1",

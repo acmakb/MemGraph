@@ -1,8 +1,8 @@
 import { useEffect, useState } from 'react'
 import { useStore } from './store'
-import { getStoredAccessKey, getStoredAdminKey } from './api'
-import Sidebar from './components/Sidebar'
-import ChatArea from './components/ChatArea'
+import { getStoredAccessKey, getStoredAdminKey } from './services/api'
+import Sidebar from './features/sidebar/Sidebar'
+import ChatArea from './features/chat/ChatArea'
 import ErrorBoundary from './components/ErrorBoundary'
 import './App.css'
 

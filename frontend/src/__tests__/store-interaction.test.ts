@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach, vi } from 'vitest'
 import { useStore } from '../store'
 import type { SSEEvent } from '../types'
 
-vi.mock('../api', () => ({
+vi.mock('../services/api', () => ({
   api: {
     getHealth: vi
       .fn()
@@ -95,7 +95,7 @@ describe('对话管理交互', () => {
       ],
     })
     await useStore.getState().renameConversation('conv-1', '新标题')
-    const { api } = await import('../api')
+    const { api } = await import('../services/api')
     expect(api.renameConversation).toHaveBeenCalledWith('user1', 'conv-1', '新标题')
   })
 
@@ -107,7 +107,7 @@ describe('对话管理交互', () => {
       currentConvId: 'conv-1',
     })
     await useStore.getState().deleteConversation('conv-1')
-    const { api } = await import('../api')
+    const { api } = await import('../services/api')
     expect(api.deleteConversation).toHaveBeenCalledWith('user1', 'conv-1')
   })
 })
@@ -129,7 +129,7 @@ describe('消息、工具调用与 HITL 交互', () => {
   })
 
   it('sendMessage 应处理 token、tool_call、trace 与 memory_review SSE 事件', async () => {
-    const { api } = await import('../api')
+    const { api } = await import('../services/api')
     const mockStream = (async function* (): AsyncGenerator<SSEEvent> {
       yield { type: 'status', text: '正在执行多 Agent 工作流...' }
       yield { type: 'tool_call', name: 'create_todo', args: { content: '写简历' } }
@@ -207,7 +207,7 @@ describe('消息、工具调用与 HITL 交互', () => {
   })
 
   it('sendMessage 应处理错误事件', async () => {
-    const { api } = await import('../api')
+    const { api } = await import('../services/api')
     const mockStream = (async function* (): AsyncGenerator<SSEEvent> {
       yield { type: 'error', text: '连接超时' }
     })()
@@ -248,14 +248,14 @@ describe('用户与记忆管理交互', () => {
     await useStore.getState().loadMemoryStats()
     expect(useStore.getState().memoryStats?.total).toBe(5)
 
-    const { api } = await import('../api')
+    const { api } = await import('../services/api')
     vi.mocked(api.getMemoryStats).mockRejectedValueOnce(new Error('网络错误'))
     await useStore.getState().loadMemoryStats()
     expect(useStore.getState().error).toBeTruthy()
   })
 
   it('应处理 v3 DAG 节点事件、记忆演化通知、主题切换与停止生成', async () => {
-    const { api } = await import('../api')
+    const { api } = await import('../services/api')
     const mockStream = (async function* (): AsyncGenerator<SSEEvent> {
       yield { type: 'node_start', node: 'rag_retrieval', label: '3-Way GraphRAG 检索' }
       yield {

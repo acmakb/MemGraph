@@ -106,7 +106,7 @@ class TestMemoryProfileTodoAndHITLAPI:
 
     def test_hitl_review_endpoint(self, client):
         import server
-        from memory_manager import EmotionType, MemoryCategory
+        from app.memory.manager import EmotionType, MemoryCategory
 
         gov = server._app_state["governance"]
         rev = gov.submit_sensitive_candidate(
@@ -164,7 +164,7 @@ class TestConfigValidationAndRateLimit:
     def test_chat_validation_and_rate_limit(self, client):
         assert client.post("/api/chat/u1", json={"message": ""}).status_code == 422
         assert client.post("/api/chat/u1", json={"message": "x" * 10001}).status_code == 422
-        with patch("server._chat_limiter.is_allowed", return_value=False):
+        with patch("app.core.security.chat_limiter.is_allowed", return_value=False):
             r = client.post("/api/chat/u1", json={"message": "hello"})
             assert r.status_code == 429
 

@@ -10,11 +10,11 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 os.environ["MEMGRAPH_DISABLE_EXTERNAL_INFRA"] = "1"
 os.environ["MEMGRAPH_DISABLE_EMBEDDING"] = "1"
 
-from database import DatabaseManager  # noqa: E402
-from knowledge_graph import KnowledgeGraphStore, extract_triples_rule_based  # noqa: E402
-from mcp_client import MCPClientManager  # noqa: E402
-from memory_manager import MemoryCategory, MemoryManager  # noqa: E402
-from token_budget import TokenBudgetManager, count_tokens  # noqa: E402
+from app.agent.token_budget import TokenBudgetManager, count_tokens  # noqa: E402
+from app.infra.database import DatabaseManager  # noqa: E402
+from app.mcp.client import MCPClientManager  # noqa: E402
+from app.memory.knowledge_graph import KnowledgeGraphStore, extract_triples_rule_based  # noqa: E402
+from app.memory.manager import MemoryCategory, MemoryManager  # noqa: E402
 
 
 class TestKnowledgeGraphAndGraphRAG:
@@ -202,7 +202,7 @@ class TestTokenBudgetAndMCPClient:
             assert client.delete_server("local-docs") is True
             assert client.list_servers() == []
 
-        import mcp_server
+        import app.mcp.server as mcp_server
 
         assert mcp_server.mcp is not None
         assert callable(mcp_server.query_knowledge_graph)
@@ -211,7 +211,7 @@ class TestTokenBudgetAndMCPClient:
     def test_durable_checkpointer_fallback_and_async_interface(self):
         import inspect
 
-        from agent_graph import TURN_EXTRACTION_PROMPT, create_durable_checkpointer
+        from app.agent.graph import TURN_EXTRACTION_PROMPT, create_durable_checkpointer
 
         rendered = TURN_EXTRACTION_PROMPT.format(
             current_wm="{}",
