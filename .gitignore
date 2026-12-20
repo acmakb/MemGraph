@@ -1,0 +1,51 @@
+# Environment & secrets
+.env
+.env.local
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.ruff_cache/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# IDE & agent tools
+.idea/
+.vscode/
+.deep-copilot/
+.agents/
+*.swp
+*.swo
+
+# Frontend
+frontend/dist/
+frontend/node_modules/
+frontend/package-lock.json
+frontend/tsconfig.app.tsbuildinfo
+frontend/tsconfig.node.tsbuildinfo
+
+# Local runtime data & logs
+backend/memory_store/*
+!backend/memory_store/.gitkeep
+backend/conversations/*
+!backend/conversations/.gitkeep
+backend/prompt_config.json
+backend/runtime_model_config.json
+*.db
+*.db-shm
+*.db-wal
+*.log
+
+# OS files
+.DS_Store
+Thumbs.db
+desktop.ini

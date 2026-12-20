@@ -1,0 +1,241 @@
+.bubble-row {
+  display: flex;
+  align-items: flex-end;
+  gap: 10px;
+  margin: 8px 0;
+  padding: 0 32px;
+}
+
+.bubble-row--user {
+  justify-content: flex-end;
+}
+
+.bubble-row--assistant {
+  justify-content: flex-start;
+}
+
+.bubble-column {
+  display: flex;
+  flex-direction: column;
+  max-width: 72%;
+  gap: 6px;
+}
+
+.bubble-row--user .bubble-column {
+  align-items: flex-end;
+}
+
+.bubble-avatar {
+  width: 34px;
+  height: 34px;
+  border-radius: 10px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 12px;
+  font-weight: 800;
+  letter-spacing: -0.02em;
+  flex-shrink: 0;
+}
+
+.bubble-avatar--assistant {
+  background: linear-gradient(135deg, #6366F1, #4F46E5);
+  color: #fff;
+  box-shadow: 0 2px 8px var(--color-accent-glow);
+}
+
+.bubble-avatar--user {
+  background: linear-gradient(135deg, #334155, #1E293B);
+  color: #fff;
+}
+
+.bubble {
+  padding: 12px 18px;
+  border-radius: var(--radius-lg);
+  font-size: 14.5px;
+  line-height: 1.55;
+  word-wrap: break-word;
+  word-break: break-word;
+  position: relative;
+  animation: bubbleIn 0.3s var(--ease-spring);
+}
+
+@keyframes bubbleIn {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.bubble--user {
+  background: var(--color-user-bubble);
+  color: var(--color-text);
+  border-bottom-right-radius: 6px;
+}
+
+.bubble--assistant {
+  background: var(--color-assistant-bubble);
+  color: var(--color-text);
+  border: 1px solid var(--color-border);
+  box-shadow: var(--shadow-xs);
+  border-bottom-left-radius: 6px;
+}
+
+.bubble p {
+  margin: 0;
+}
+
+.bubble p + p {
+  margin-top: 6px;
+}
+
+.bubble code {
+  background: rgba(79, 70, 229, 0.08);
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 12.5px;
+  font-family: var(--font-mono);
+}
+
+.bubble pre {
+  background: #F1F5F9;
+  padding: 12px 14px;
+  border-radius: var(--radius-sm);
+  overflow-x: auto;
+  margin: 8px 0;
+}
+
+.bubble pre code {
+  background: none;
+  padding: 0;
+}
+
+.bubble ul, .bubble ol {
+  padding-left: 20px;
+  margin: 6px 0;
+}
+
+.bubble-image {
+  max-width: 240px;
+  max-height: 240px;
+  border-radius: var(--radius-md);
+  display: block;
+}
+
+.bubble--has-image {
+  padding: 6px;
+}
+
+.bubble--has-image .bubble-text {
+  padding: 8px 12px 4px;
+}
+
+/* ── Agent Trace & Tool Execution Pill ── */
+.bubble-trace-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.bubble-trace-pill {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: var(--radius-full);
+  background: var(--color-surface);
+  border: 1px solid var(--color-border);
+  font-size: 11.5px;
+  color: var(--color-text-dim);
+  align-self: flex-start;
+  transition: border-color 0.15s, color 0.15s;
+}
+
+.bubble-trace-pill:hover {
+  border-color: var(--color-accent);
+  color: var(--color-accent);
+}
+
+.bubble-trace-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--color-success);
+}
+
+.bubble-trace-caret {
+  font-size: 10px;
+  opacity: 0.7;
+}
+
+.bubble-trace-panel {
+  background: var(--color-surface);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  padding: 10px 12px;
+  font-size: 12px;
+  color: var(--color-text-dim);
+  box-shadow: var(--shadow-xs);
+}
+
+.bubble-trace-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+  gap: 6px 12px;
+}
+
+.bubble-tool-list {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--color-border);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.bubble-tool-item {
+  background: var(--color-bg);
+  border-radius: 6px;
+  padding: 6px 10px;
+}
+
+.bubble-tool-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 3px;
+}
+
+.bubble-tool-status {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 6px;
+}
+
+.bubble-tool-status--ok {
+  background: #DCFCE7;
+  color: #166534;
+}
+
+.bubble-tool-status--running {
+  background: #FEF3C7;
+  color: #92400E;
+}
+
+.bubble-tool-status--error {
+  background: #FEE2E2;
+  color: #991B1B;
+}
+
+.bubble-tool-args,
+.bubble-tool-res {
+  font-size: 11.5px;
+  color: var(--color-text-dim);
+  word-break: break-all;
+}

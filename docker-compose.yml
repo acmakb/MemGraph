@@ -1,0 +1,100 @@
+name: memgraph
+
+services:
+  postgres:
+    image: postgres:15
+    container_name: memgraph-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-memgraph}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-memgraph123}
+      POSTGRES_DB: ${POSTGRES_DB:-memgraph}
+    ports:
+      - "${POSTGRES_PORT:-5433}:5432"
+    volumes:
+      - memgraph_postgres_data:/var/lib/postgresql/data
+    networks:
+      - memgraph-net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-memgraph} -d ${POSTGRES_DB:-memgraph}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    image: redis:7-alpine
+    container_name: memgraph-redis
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "${REDIS_PORT:-6380}:6379"
+    volumes:
+      - memgraph_redis_data:/data
+    networks:
+      - memgraph-net
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  qdrant:
+    image: qdrant/qdrant:latest
+    container_name: memgraph-qdrant
+    restart: unless-stopped
+    ports:
+      - "${QDRANT_HTTP_PORT:-6337}:6333"
+      - "${QDRANT_GRPC_PORT:-6338}:6334"
+    volumes:
+      - memgraph_qdrant_data:/qdrant/storage
+    networks:
+      - memgraph-net
+
+  backend:
+    build:
+      context: .
+      dockerfile: Dockerfile.backend
+    container_name: memgraph-backend
+    profiles: ["full"]
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-memgraph}:${POSTGRES_PASSWORD:-memgraph123}@postgres:5432/${POSTGRES_DB:-memgraph}
+      REDIS_URL: redis://redis:6379/0
+      QDRANT_URL: http://qdrant:6333
+      QDRANT_COLLECTION: ${QDRANT_COLLECTION:-memgraph_memory}
+    ports:
+      - "${BACKEND_PORT:-8000}:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      qdrant:
+        condition: service_started
+    networks:
+      - memgraph-net
+
+  frontend:
+    build:
+      context: .
+      dockerfile: Dockerfile.frontend
+    container_name: memgraph-frontend
+    profiles: ["full"]
+    restart: unless-stopped
+    ports:
+      - "${FRONTEND_PORT:-3000}:80"
+    depends_on:
+      - backend
+    networks:
+      - memgraph-net
+
+networks:
+  memgraph-net:
+    driver: bridge
+
+volumes:
+  memgraph_postgres_data:
+  memgraph_redis_data:
+  memgraph_qdrant_data:
