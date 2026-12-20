@@ -109,7 +109,7 @@
 
 ## 快速启动
 
-完整 Windows / macOS / Linux 启动、Docker Compose 编排、MCP 双向接入与评测指南请阅读 **[docs/QUICKSTART.md](docs/QUICKSTART.md)**。
+完整 Windows / macOS / Linux 启动、Docker Compose 编排、MCP 双向接入与评测指南请阅读 **[docs/QUICKSTART.md](docs/QUICKSTART.md)**；详细功能与底层技术实现解析请阅读 **[docs/FEATURES_AND_IMPLEMENTATION.md](docs/FEATURES_AND_IMPLEMENTATION.md)**。
 
 ```bash
 # 1. 准备环境变量
@@ -202,6 +202,7 @@ MemGraph/
 │   ├── types/index.ts                  # 全量领域 TypeScript 类型定义
 │   └── __tests__/                      # Vitest 组件与状态交互测试（17 tests）
 ├── docs/
+│   ├── FEATURES_AND_IMPLEMENTATION.md  # 功能全景与核心技术实现文档
 │   ├── QUICKSTART.md                   # 启动、部署、MCP 双向接入与评测完整文档
 │   └── eval_report.md                  # 最新实测 RAG 评测报告
 ├── pyproject.toml / uv.lock            # uv 依赖与 Python 3.12 锁定配置
