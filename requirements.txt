@@ -10,7 +10,7 @@ uvicorn>=0.30.0
 python-multipart>=0.0.9
 sse-starlette>=2.0.0
 python-dotenv>=1.0.0
-pydantic>=2.7.0
+pydantic>=2.14.4
 
 # Multimodal & Retrieval (Hybrid BM25 + Vector)
 Pillow>=10.0.0
