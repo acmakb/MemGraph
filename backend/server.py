@@ -402,6 +402,10 @@ async def chat(user_id: str, req: ChatRequest, request: Request):
         raise HTTPException(status_code=500, detail=f"未配置有效 API Key，请在 .env 中配置 {key_name}")
 
     uid = user_id.strip() or DEFAULT_USER_ID
+    conv_store: ConversationStore = _app_state["conversation_store"]
+    effective_conv_id = req.conversation_id
+    if not effective_conv_id:
+        _, effective_conv_id = await asyncio.to_thread(conv_store.ensure_conversation, uid)
     cancel_event = asyncio.Event()
 
     async def _watch_disconnect():
@@ -426,7 +430,7 @@ async def chat(user_id: str, req: ChatRequest, request: Request):
                 observability_store=_app_state["observability_store"],
                 user_id=uid,
                 user_message=req.message,
-                conversation_id=req.conversation_id,
+                conversation_id=effective_conv_id,
                 conversation_history=req.conversation_history,
                 image_data=req.image_data,
                 cancel_event=cancel_event,
@@ -445,11 +449,10 @@ async def chat(user_id: str, req: ChatRequest, request: Request):
                     return
                 yield f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n"
 
-            conv_store: ConversationStore = _app_state["conversation_store"]
             cid = await asyncio.to_thread(
                 conv_store.append_turn,
                 uid,
-                req.conversation_id,
+                effective_conv_id,
                 req.message,
                 reply or "（已中止生成）",
                 req.image_data,

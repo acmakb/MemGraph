@@ -207,3 +207,24 @@ class TestTokenBudgetAndMCPClient:
         assert mcp_server.mcp is not None
         assert callable(mcp_server.query_knowledge_graph)
         assert callable(mcp_server.get_memory_graph)
+
+    def test_durable_checkpointer_fallback_and_async_interface(self):
+        import inspect
+
+        from agent_graph import TURN_EXTRACTION_PROMPT, create_durable_checkpointer
+
+        rendered = TURN_EXTRACTION_PROMPT.format(
+            current_wm="{}",
+            user_msg="我在杭州工作",
+            assistant_reply="记住了",
+        )
+        assert "我在杭州工作" in rendered
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = DatabaseManager(sqlite_path=os.path.join(tmp, "cp.db"), use_external=False)
+            saver, cm, backend = create_durable_checkpointer(db)
+            assert backend == "memory"
+            assert cm is None
+            assert inspect.iscoroutinefunction(saver.aget_tuple)
+            assert inspect.iscoroutinefunction(saver.aput)
+            assert inspect.iscoroutinefunction(saver.aput_writes)

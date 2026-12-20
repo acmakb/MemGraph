@@ -76,19 +76,73 @@ _token_budget = TokenBudgetManager()
 
 
 def create_durable_checkpointer(db: DatabaseManager) -> Tuple[Any, Optional[Any], str]:
-    """Create PostgreSQL-backed `PostgresSaver` when connected to PG, else `MemorySaver`.
+    """Create PostgreSQL-backed sync+async checkpointer when connected to PG, else `MemorySaver`.
 
-    Returns `(checkpointer, context_manager_to_exit, backend_name)`.
+    `langgraph-checkpoint-postgres`'s `PostgresSaver` only implements synchronous methods,
+    whereas `AsyncPostgresSaver` fails on Windows' default `ProactorEventLoop`. Wrapping a
+    pooled `PostgresSaver` with `asyncio.to_thread` async delegates supports both FastAPI
+    `ainvoke()` streaming and synchronous HITL / Time-Travel queries cross-platform.
+
+    Returns `(checkpointer, resource_with_exit, backend_name)`.
     """
     if db.is_postgres and db.database_url:
         try:
             from langgraph.checkpoint.postgres import PostgresSaver
+            from psycopg.rows import dict_row
+            from psycopg_pool import ConnectionPool
 
-            cm = PostgresSaver.from_conn_string(db.database_url)
-            saver = cm.__enter__()
+            class HybridPostgresSaver(PostgresSaver):
+                """Cross-platform PostgresSaver supporting both sync and async LangGraph execution."""
+
+                async def aget_tuple(self, config: RunnableConfig):
+                    return await asyncio.to_thread(self.get_tuple, config)
+
+                async def aput(self, config: RunnableConfig, checkpoint, metadata, new_versions):
+                    return await asyncio.to_thread(self.put, config, checkpoint, metadata, new_versions)
+
+                async def aput_writes(self, config: RunnableConfig, writes, task_id: str, task_path: str = ""):
+                    return await asyncio.to_thread(self.put_writes, config, writes, task_id, task_path)
+
+                async def alist(self, config: RunnableConfig | None, *, filter=None, before=None, limit=None):
+                    rows = await asyncio.to_thread(
+                        lambda: list(self.list(config, filter=filter, before=before, limit=limit))
+                    )
+                    for row in rows:
+                        yield row
+
+                async def adelete_thread(self, thread_id: str) -> None:
+                    await asyncio.to_thread(self.delete_thread, thread_id)
+
+                async def adelete_for_runs(self, run_ids) -> None:
+                    await asyncio.to_thread(self.delete_for_runs, run_ids)
+
+                async def acopy_thread(self, source_thread_id: str, target_thread_id: str) -> None:
+                    await asyncio.to_thread(self.copy_thread, source_thread_id, target_thread_id)
+
+                async def aprune(self, thread_ids, *, strategy: str = "keep_latest") -> None:
+                    await asyncio.to_thread(self.prune, thread_ids, strategy=strategy)
+
+                async def aget_delta_channel_history(self, *, config: RunnableConfig, channels):
+                    return await asyncio.to_thread(
+                        self.get_delta_channel_history, config=config, channels=channels
+                    )
+
+            pool = ConnectionPool(
+                conninfo=db.database_url,
+                min_size=1,
+                max_size=6,
+                open=True,
+                kwargs={
+                    "autocommit": True,
+                    "prepare_threshold": 0,
+                    "row_factory": dict_row,
+                    "connect_timeout": 5,
+                },
+            )
+            saver = HybridPostgresSaver(pool)
             saver.setup()
-            logger.info("[Checkpointer] Durable PostgresSaver initialized")
-            return saver, cm, "postgres"
+            logger.info("[Checkpointer] Durable HybridPostgresSaver (sync+async pool) initialized")
+            return saver, pool, "postgres"
         except Exception as exc:
             logger.warning("[Checkpointer] PostgresSaver unavailable, falling back to MemorySaver: %s", exc)
     return MemorySaver(), None, "memory"
@@ -136,7 +190,7 @@ TURN_EXTRACTION_PROMPT = """你是 MemGraph 的记忆治理与知识图谱抽取
 1. facts：值得长期记住的客观事实、偏好、目标、事件、变更或情绪（仅提取用户明确说出的内容，禁止推测和寒暄；无新信息返回 []）。
    每条 fact 需标记 sensitive（是否包含手机号、证件号、家庭住址、银行卡、密码/密钥、薪资负债、医疗病史等敏感隐私）和 sensitivity_reason。
 2. triples：知识图谱实体关系三元组（数组，最多 5 条），用于多跳推理。用户本人统一用 "用户" 表示，实体类型可选 user/person/organization/location/project/preference/skill/event/concept。
-3. profile_patch：适合更新到结构化档案卡的字段（如 "identity.name", "identity.occupation", "identity.location", "preferences.hobbies", "preferences.goals", "emotional_profile.recent_mood_trend"；无更新返回 {}）。
+3. profile_patch：适合更新到结构化档案卡的字段（如 "identity.name", "identity.occupation", "identity.location", "preferences.hobbies", "preferences.goals", "emotional_profile.recent_mood_trend"；无更新返回 {{}}）。
 4. working_memory：更新后的跨对话工作记忆摘要（<=150字）和最多 5 个 open_topics。
 
 当前工作记忆：{current_wm}
