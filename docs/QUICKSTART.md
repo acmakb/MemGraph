@@ -6,7 +6,7 @@
 
 ## 一、环境要求
 
-- **Python** 3.11+（推荐 Conda 虚拟环境）
+- **uv**（Python 包与虚拟环境管理工具，自动管理 Python 3.12 与 `.venv`，无需手动配置 conda/pip）
 - **Node.js** 18+（推荐 20 LTS）
 - **Docker Desktop**（用于运行 PostgreSQL 15 + Redis 7 + Qdrant；未启动 Docker 时后端自动安全回退到本地 SQLite + 进程内缓存，不影响基础体验）
 
@@ -84,13 +84,14 @@ docker compose down
 docker compose down -v
 ```
 
-### 2. 启动后端（FastAPI + LangGraph）
+### 2. 启动后端（FastAPI + LangGraph，使用 `uv`）
 
 ```powershell
-conda activate giftia   # 或你自己的 Python 3.11+ 环境
-pip install -r requirements.txt
-cd backend
-python -m uvicorn server:app --host 127.0.0.1 --port 8000 --reload
+# 自动创建 .venv 并按 uv.lock 精确同步依赖（包含开发工具）
+uv sync
+
+# 启动后端（自动使用项目 .venv，无需手动激活环境）
+uv run --directory backend uvicorn server:app --host 127.0.0.1 --port 8000 --reload
 ```
 
 验证后端与基础设施连接状态：访问 `http://127.0.0.1:8000/api/health` 或 Swagger 文档 `http://127.0.0.1:8000/docs`。
@@ -132,7 +133,7 @@ MemGraph 通过 `FastMCP` 将长期记忆、用户档案、持久化待办、待
 
 ```powershell
 cd E:\myprojects\giftia
-python backend/mcp_server.py
+uv run python backend/mcp_server.py
 ```
 
 在支持 MCP 的客户端（如 Claude Desktop / Cursor / Antigravity）中添加 stdio 配置示例：
@@ -141,8 +142,8 @@ python backend/mcp_server.py
 {
   "mcpServers": {
     "memgraph-memory": {
-      "command": "python",
-      "args": ["E:/myprojects/giftia/backend/mcp_server.py"]
+      "command": "uv",
+      "args": ["run", "--directory", "E:/myprojects/giftia", "python", "backend/mcp_server.py"]
     }
   }
 }
@@ -164,21 +165,21 @@ python backend/mcp_server.py
 
 ```powershell
 # 离线 BM25 / Hybrid 评测
-python backend/eval_memory.py --k 5
+uv run python backend/eval_memory.py --k 5
 
 # 开启真实 Embedding 对比 BM25 vs Vector vs Hybrid RRF vs Hybrid Rerank
-python backend/eval_memory.py --k 5 --with-embeddings --markdown docs/eval_report.md
+uv run python backend/eval_memory.py --k 5 --with-embeddings --markdown docs/eval_report.md
 
 # 追加 LLM-as-a-Judge（Context Precision / Recall / Faithfulness）
-python backend/eval_memory.py --k 5 --with-embeddings --llm-judge --judge-sample 10 --markdown docs/eval_report.md
+uv run python backend/eval_memory.py --k 5 --with-embeddings --llm-judge --judge-sample 10 --markdown docs/eval_report.md
 ```
 
 ### 2. 前后端代码检查与测试
 
 ```powershell
 # 后端 Lint + 30 个单元测试
-ruff check backend
-cd backend && python -m pytest tests/ -v
+uv run ruff check backend
+uv run pytest backend/tests/ -v
 
 # 前端 ESLint + TypeScript 构建 + Vitest 测试
 cd frontend && npm run lint && npm run build && npm run test

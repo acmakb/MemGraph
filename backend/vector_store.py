@@ -45,7 +45,7 @@ class QdrantMemoryVectorStore:
         try:
             from qdrant_client import QdrantClient, models
 
-            self._client = QdrantClient(url=self.url, timeout=3)
+            self._client = QdrantClient(url=self.url, timeout=3, check_compatibility=False)
             self._models = models
             self._client.get_collections()
             self.enabled = True

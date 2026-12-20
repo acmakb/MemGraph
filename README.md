@@ -109,9 +109,9 @@ cp .env.example .env    # Windows: copy .env.example .env（填入 DEEPSEEK_API_
 # 2. 启动 PostgreSQL + Redis + Qdrant 基础设施组（Docker Desktop 自动归组为 memgraph）
 docker compose up -d
 
-# 3. 启动后端（端口 8000）
-pip install -r requirements.txt
-cd backend && python -m uvicorn server:app --host 127.0.0.1 --port 8000 --reload
+# 3. 同步依赖并启动后端（uv 自动管理虚拟环境，端口 8000）
+uv sync
+uv run --directory backend uvicorn server:app --host 127.0.0.1 --port 8000 --reload
 
 # 4. 启动前端（端口 3000）
 cd frontend && npm install && npm run dev
@@ -154,6 +154,9 @@ MemGraph/
 ├── docs/
 │   ├── QUICKSTART.md           # 启动、部署、MCP 与评测完整文档
 │   └── eval_report.md          # 最新实测 RAG 评测报告
+├── pyproject.toml              # uv 项目与依赖配置（PEP 621 + dependency-groups）
+├── uv.lock                     # uv 锁定文件（可复现依赖解析）
+├── .python-version             # 固定 Python 3.12
 ├── docker-compose.yml          # memgraph 统一编排栈（Infra 默认 + full profile 全栈）
 ├── Dockerfile.backend
 ├── Dockerfile.frontend

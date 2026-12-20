@@ -2,7 +2,7 @@
 title MemGraph - Multi-Agent Memory Assistant
 
 echo ============================================
-echo    MemGraph - One-Click Local Start
+echo    MemGraph - One-Click Local Start (uv)
 echo ============================================
 echo.
 
@@ -22,9 +22,9 @@ if %errorlevel% equ 0 (
     echo [1/4] Docker not found, backend will fall back to local SQLite/in-memory.
 )
 
-where python >nul 2>&1
+where uv >nul 2>&1
 if %errorlevel% neq 0 (
-    echo [ERROR] Python not found. Install Python 3.11+
+    echo [ERROR] uv not found. Install uv: powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"
     pause
     exit /b 1
 )
@@ -36,18 +36,15 @@ if %errorlevel% neq 0 (
     exit /b 1
 )
 
-echo [2/4] Checking Python dependencies...
-python -c "import fastapi, langgraph, rank_bm25" >nul 2>&1
+echo [2/4] Syncing Python dependencies with uv...
+uv sync --frozen --no-dev
 if %errorlevel% neq 0 (
-    echo       Installing Python dependencies...
-    pip install -r requirements.txt
+    uv sync --no-dev
     if %errorlevel% neq 0 (
-        echo [ERROR] Failed to install Python dependencies
+        echo [ERROR] uv sync failed
         pause
         exit /b 1
     )
-) else (
-    echo       Python dependencies OK
 )
 
 echo [3/4] Checking frontend dependencies...
@@ -64,7 +61,7 @@ if not exist "frontend\node_modules" (
 )
 
 echo [4/4] Starting MemGraph Backend (8000) and Frontend (3000)...
-start "MemGraph Backend" /d "%~dp0backend" cmd /k python -m uvicorn server:app --host 127.0.0.1 --port 8000 --reload
+start "MemGraph Backend" /d "%~dp0" cmd /k uv run --directory backend uvicorn server:app --host 127.0.0.1 --port 8000 --reload
 start "MemGraph Frontend" /d "%~dp0frontend" cmd /k npm run dev
 
 echo.

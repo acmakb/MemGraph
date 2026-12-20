@@ -1,3 +1,40 @@
+[project]
+name = "memgraph"
+version = "2.0.0"
+description = "LangGraph-based Long-Term Memory Multi-Agent Personal Assistant"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi>=0.115.0",
+    "jieba>=0.42.1",
+    "langchain-core>=0.3.0",
+    "langchain-openai>=0.3.0",
+    "langgraph>=0.4.0",
+    "langsmith>=0.1.0",
+    "mcp>=1.9.0",
+    "numpy>=1.24.0",
+    "pillow>=10.0.0",
+    "psycopg-pool>=3.2.0",
+    "psycopg[binary]>=3.2.0",
+    "pydantic>=2.7.0",
+    "python-dotenv>=1.0.0",
+    "python-multipart>=0.0.9",
+    "qdrant-client>=1.12.0",
+    "rank-bm25>=0.2.2",
+    "redis>=5.0.0",
+    "sse-starlette>=2.0.0",
+    "uvicorn>=0.30.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0.0",
+    "ruff>=0.8.0",
+]
+
+[tool.uv]
+package = false
+
 [tool.ruff]
 target-version = "py311"
 line-length = 120

@@ -30,11 +30,14 @@ from user_profile import ProfileManager, UserProfile  # noqa: E402
 from working_memory import WorkingMemoryStore  # noqa: E402
 
 try:
-    from mcp.server.fastmcp import FastMCP
-except Exception as exc:  # pragma: no cover
-    raise RuntimeError("请先安装 MCP 依赖：pip install 'mcp>=1.9.0'") from exc
+    from mcp.server.mcpserver import MCPServer as _MCPServer
+except ImportError:
+    try:
+        from mcp.server.fastmcp import FastMCP as _MCPServer
+    except Exception as exc:  # pragma: no cover
+        raise RuntimeError("请先同步 MCP 依赖：uv sync") from exc
 
-mcp = FastMCP("memgraph-memory")
+mcp = _MCPServer("memgraph-memory")
 
 _db = DatabaseManager()
 _cache = RedisCache()
