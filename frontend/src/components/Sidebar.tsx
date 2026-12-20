@@ -1,4 +1,5 @@
 import { useState } from 'react'
+import { Activity, Database, Edit3, Moon, Plus, Sun, Trash2 } from 'lucide-react'
 import { useStore } from '../store'
 import ConversationList from './ConversationList'
 import UserSection from './UserSection'
@@ -13,6 +14,8 @@ import './Sidebar.css'
 export default function Sidebar() {
   const modelConfig = useStore((s) => s.modelConfig)
   const pendingReviews = useStore((s) => s.pendingReviews)
+  const theme = useStore((s) => s.theme)
+  const toggleTheme = useStore((s) => s.toggleTheme)
   const createConversation = useStore((s) => s.createConversation)
   const clearMemories = useStore((s) => s.clearMemories)
   const [showModel, setShowModel] = useState(false)
@@ -44,25 +47,40 @@ export default function Sidebar() {
         </div>
         <div className="sidebar-brand-text">
           <div className="sidebar-brand-name">MemGraph</div>
-          <div className="sidebar-brand-sub">LangGraph Multi-Agent</div>
+          <div className="sidebar-brand-sub">GraphRAG · v3.0</div>
         </div>
-        {modelConfig && (
-          <button
-            className="sidebar-brand-model"
-            onClick={() => setShowModel(true)}
-            title="点击动态切换 LLM 模型"
-          >
-            <span className="sidebar-brand-model-dot" />
-            <span className="sidebar-brand-model-label">{modelConfig.model}</span>
-          </button>
-        )}
+        <button
+          type="button"
+          onClick={toggleTheme}
+          title={theme === 'dark' ? '切换浅色模式' : '切换深色模式'}
+          style={{
+            padding: 6,
+            borderRadius: 8,
+            color: 'var(--color-text-dim)',
+            border: '1px solid var(--color-border)',
+            background: 'var(--color-surface)',
+            display: 'flex',
+            alignItems: 'center',
+          }}
+        >
+          {theme === 'dark' ? <Sun size={14} /> : <Moon size={14} />}
+        </button>
       </div>
 
+      {modelConfig && (
+        <button
+          className="sidebar-brand-model"
+          onClick={() => setShowModel(true)}
+          title="点击动态切换 LLM 模型"
+          style={{ marginBottom: 8, width: '100%', justifyContent: 'center' }}
+        >
+          <span className="sidebar-brand-model-dot" />
+          <span className="sidebar-brand-model-label">{modelConfig.model}</span>
+        </button>
+      )}
+
       <button className="sidebar-new-chat" onClick={handleNewChat}>
-        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round">
-          <line x1="12" y1="5" x2="12" y2="19" />
-          <line x1="5" y1="12" x2="19" y2="12" />
-        </svg>
+        <Plus size={16} />
         开启新对话
       </button>
 
@@ -74,12 +92,8 @@ export default function Sidebar() {
 
       <div className="sidebar-actions">
         <button className="sidebar-action-btn" onClick={() => setShowMemory(true)}>
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-            <ellipse cx="12" cy="5" rx="9" ry="3" />
-            <path d="M21 12c0 1.66-4 3-9 3s-9-1.34-9-3" />
-            <path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5" />
-          </svg>
-          记忆与待办
+          <Database size={15} />
+          记忆 · 图谱 · MCP
           {pendingReviews.length > 0 && (
             <span
               style={{
@@ -98,17 +112,12 @@ export default function Sidebar() {
         </button>
 
         <button className="sidebar-action-btn" onClick={() => setShowObservability(true)}>
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-            <polyline points="22 12 18 12 15 21 9 3 6 12 2 12" />
-          </svg>
-          链路与指标
+          <Activity size={15} />
+          链路 · 指标 · 评测
         </button>
 
         <button className="sidebar-action-btn" onClick={() => setShowPrompt(true)}>
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-            <path d="M12 20h9" />
-            <path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z" />
-          </svg>
+          <Edit3 size={15} />
           系统提示词
         </button>
 
@@ -116,10 +125,7 @@ export default function Sidebar() {
           className="sidebar-action-btn sidebar-action-btn--danger"
           onClick={() => setShowClearConfirm(true)}
         >
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-            <polyline points="3 6 5 6 21 6" />
-            <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" />
-          </svg>
+          <Trash2 size={15} />
           清除记忆
         </button>
       </div>
@@ -132,8 +138,8 @@ export default function Sidebar() {
       {showPrompt && <PromptDialog onClose={() => setShowPrompt(false)} />}
       {showClearConfirm && (
         <ConfirmDialog
-          title="清除长期记忆"
-          message="确定清除当前用户的长期记忆、工作记忆和待审核记录？此操作不可撤销。"
+          title="清除长期记忆与图谱"
+          message="确定清除当前用户的长期记忆、知识图谱、工作记忆和待审核记录？此操作不可撤销。"
           onConfirm={handleClearMemories}
           onCancel={() => setShowClearConfirm(false)}
         />

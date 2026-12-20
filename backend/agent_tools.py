@@ -1,8 +1,8 @@
-"""Scoped LangChain Tools for the MemGraph ReAct Agent.
+"""Scoped LangChain Tools for the MemGraph Multi-Step ReAct Agent.
 
 Each tool is bound to the authenticated `user_id` via closure so the LLM can
 never access or mutate another user's records, and shares the exact same
-repository/service layer as the MCP Server (`mcp_server.py`).
+PostgreSQL + Redis + Qdrant + GraphRAG service layer as the MCP Server.
 """
 
 from __future__ import annotations
@@ -11,6 +11,7 @@ import json
 from typing import Any, List, Optional
 
 from conversation_store import ConversationStore
+from knowledge_graph import KnowledgeGraphStore
 from langchain_core.tools import tool
 from memory_manager import MemoryManager
 from todo_store import TodoStore
@@ -23,17 +24,23 @@ def build_user_tools(
     profile_manager: ProfileManager,
     todo_store: TodoStore,
     conversation_store: Optional[ConversationStore] = None,
+    knowledge_graph: Optional[KnowledgeGraphStore] = None,
 ) -> List[Any]:
-    """Create user-scoped LangChain tools for dynamic Agent Tool Calling."""
+    """Create user-scoped LangChain tools for multi-step Agent Tool Calling."""
 
     @tool
     def search_long_term_memory(query: str, limit: int = 5) -> str:
-        """检索用户的长期记忆。当需要查找过往经历、偏好、项目、人际关系或具体事实时调用。"""
+        """检索用户的长期记忆（BM25 + Qdrant 向量 + 知识图谱 3-Way Hybrid RAG）。"""
+        graph_ids: List[str] = []
+        if knowledge_graph is not None:
+            g = knowledge_graph.search_graph_context(user_id, query, max_hops=2, limit=6)
+            graph_ids = g.get("linked_memory_ids", [])
         items = memory_manager.search_memories_explained(
             user_id=user_id,
             query=query,
             limit=max(1, min(limit, 10)),
-            mode="hybrid_rerank",
+            mode="hybrid_rerank_cutoff",
+            graph_memory_ids=graph_ids,
         )
         if not items:
             return "未检索到相关长期记忆。"
@@ -49,6 +56,24 @@ def build_user_tools(
             for m, scores in items
         ]
         return json.dumps(payload, ensure_ascii=False)
+
+    @tool
+    def query_knowledge_graph(query: str, max_hops: int = 2) -> str:
+        """执行 2-Hop 记忆知识图谱多跳查询，查找人物关系、组织、地点、偏好之间的关联路径。"""
+        if knowledge_graph is None:
+            return "知识图谱模块未启用。"
+        res = knowledge_graph.search_graph_context(
+            user_id=user_id, query=query, max_hops=max(1, min(max_hops, 3)), limit=10
+        )
+        if not res["triples"]:
+            return "图谱中暂无匹配的关系路径。"
+        return json.dumps(
+            {
+                "seed_entities": res["seed_entities"],
+                "triples": res["triples"],
+            },
+            ensure_ascii=False,
+        )
 
     @tool
     def get_user_profile() -> str:
@@ -97,7 +122,7 @@ def build_user_tools(
 
     @tool
     def complete_todo(todo_id: str) -> str:
-        """将指定 ID 的待办事项标记为已完成。"""
+        """将指定 ID 的待办事项标记为已完成（如果不确定 ID，请先调用 list_todos 查找）。"""
         item = todo_store.update_status(user_id=user_id, todo_id=todo_id, done=True)
         if not item:
             return json.dumps({"ok": False, "error": f"未找到待办 {todo_id}"}, ensure_ascii=False)
@@ -116,6 +141,7 @@ def build_user_tools(
 
     return [
         search_long_term_memory,
+        query_knowledge_graph,
         get_user_profile,
         update_user_profile,
         create_todo,

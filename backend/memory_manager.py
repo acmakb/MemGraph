@@ -121,6 +121,7 @@ class MemoryItem:
     layer: int = 3
     temporal_data: Dict = field(default_factory=dict)
     status: str = "active"
+    superseded_by: Optional[str] = None
 
     def to_dict(self) -> Dict:
         return {
@@ -139,6 +140,7 @@ class MemoryItem:
             "layer": self.layer,
             "temporal_data": self.temporal_data,
             "status": self.status,
+            "superseded_by": self.superseded_by,
         }
 
     @classmethod
@@ -151,6 +153,7 @@ class MemoryItem:
         d.setdefault("layer", 3)
         d.setdefault("temporal_data", {})
         d.setdefault("status", "active")
+        d.setdefault("superseded_by", None)
         return cls(**d)
 
 
@@ -223,7 +226,6 @@ class EmbeddingService:
             disable
             or external_infra_disabled()
             or os.environ.get("MEMGRAPH_DISABLE_EMBEDDING") == "1"
-            or os.environ.get("GIFTIA_DISABLE_EMBEDDING") == "1"
         ):
             logger.info("[EmbeddingService] Disabled by environment; using sparse BM25 only")
             return
@@ -432,6 +434,7 @@ class MemoryManager:
             status=str(row[12]),
             created_at=float(row[13]),
             last_accessed=float(row[14]),
+            superseded_by=row[15] if len(row) > 15 else None,
         )
 
     def list_memories(
@@ -459,7 +462,7 @@ class MemoryManager:
         sql = (
             "SELECT id, user_id, content, emotion, emotion_intensity, category, layer, "
             "importance, access_count, is_consolidated, tags_json, temporal_json, status, "
-            f"created_at, last_accessed FROM memories WHERE {' AND '.join(clauses)} "
+            f"created_at, last_accessed, superseded_by FROM memories WHERE {' AND '.join(clauses)} "
             "ORDER BY created_at DESC"
         )
         with self.db.connection() as conn:
@@ -472,7 +475,7 @@ class MemoryManager:
             row = conn.execute(
                 f"""SELECT id, user_id, content, emotion, emotion_intensity, category, layer,
                            importance, access_count, is_consolidated, tags_json, temporal_json,
-                           status, created_at, last_accessed
+                           status, created_at, last_accessed, superseded_by
                     FROM memories WHERE user_id = {p} AND id = {p}""",
                 (user_id, memory_id),
             ).fetchone()
@@ -650,6 +653,7 @@ class MemoryManager:
             json.dumps(memory.tags, ensure_ascii=False),
             json.dumps(memory.temporal_data or {}, ensure_ascii=False),
             memory.status,
+            memory.superseded_by,
             float(memory.created_at),
             float(memory.last_accessed),
         )
@@ -659,8 +663,8 @@ class MemoryManager:
                     """INSERT INTO memories (
                            id, user_id, content, emotion, emotion_intensity, category, layer,
                            importance, access_count, is_consolidated, tags_json, temporal_json,
-                           status, created_at, last_accessed
-                       ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                           status, superseded_by, created_at, last_accessed
+                       ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
                        ON CONFLICT (id) DO UPDATE SET
                            content = EXCLUDED.content,
                            emotion = EXCLUDED.emotion,
@@ -673,6 +677,7 @@ class MemoryManager:
                            tags_json = EXCLUDED.tags_json,
                            temporal_json = EXCLUDED.temporal_json,
                            status = EXCLUDED.status,
+                           superseded_by = EXCLUDED.superseded_by,
                            last_accessed = EXCLUDED.last_accessed""",
                     payload,
                 )
@@ -681,10 +686,159 @@ class MemoryManager:
                     """INSERT OR REPLACE INTO memories (
                            id, user_id, content, emotion, emotion_intensity, category, layer,
                            importance, access_count, is_consolidated, tags_json, temporal_json,
-                           status, created_at, last_accessed
-                       ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                           status, superseded_by, created_at, last_accessed
+                       ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                     payload,
                 )
+
+    def reconcile_and_store_memory(
+        self,
+        user_id: str,
+        content: str,
+        category: MemoryCategory = MemoryCategory.FACT,
+        emotion: Optional[EmotionType] = None,
+        emotion_intensity: Optional[float] = None,
+        importance: Optional[float] = None,
+        temporal_data: Optional[Dict] = None,
+        llm_client=None,
+        knowledge_graph=None,
+    ) -> Tuple[MemoryItem, str, Optional[str]]:
+        """Memory evolution gate (`ADD` | `UPDATE` | `SUPERSEDE` | `NOOP`) with contradiction detection.
+
+        Returns `(stored_memory, action, superseded_old_id)`.
+        """
+        clean_content = content.strip()
+        similar_hits = self.search_memories_explained(
+            user_id=user_id,
+            query=clean_content,
+            limit=3,
+            mode="hybrid_rerank",
+            adaptive_cutoff=False,
+            update_access_stats=False,
+        )
+
+        # 1. Exact duplicate short-circuit
+        for existing, _ in similar_hits:
+            if existing.content.strip() == clean_content:
+                mem = self.add_memory(
+                    user_id=user_id,
+                    content=clean_content,
+                    category=category,
+                    emotion=emotion,
+                    emotion_intensity=emotion_intensity,
+                    importance=importance,
+                    temporal_data=temporal_data,
+                )
+                return mem, "NOOP", None
+
+        # 2. Check for semantic contradiction / fact update against top similar memories
+        target_old: Optional[MemoryItem] = None
+        action = "ADD"
+        merged_content = clean_content
+
+        if similar_hits:
+            # Deterministic contradiction fast-path for mutable user attributes
+            mutable_groups = [
+                ("location", ["住在", "搬到", "租住", "居住", "目前在", "现居"]),
+                ("job", ["入职", "跳槽", "辞职", "实习", "就职", "工作在"]),
+                ("relationship", ["单身", "分手", "女朋友", "男朋友", "结婚", "对象"]),
+            ]
+            for _, kws in mutable_groups:
+                if any(k in clean_content for k in kws):
+                    for existing, _ in similar_hits:
+                        if any(k in existing.content for k in kws) and existing.content != clean_content:
+                            target_old = existing
+                            action = "SUPERSEDE"
+                            break
+                if target_old is not None:
+                    break
+
+            # Optional LLM contradiction / merge judge when top match is close
+            if action == "ADD" and llm_client is not None:
+                top_candidates = [
+                    {"id": m.id, "content": m.content}
+                    for m, sc in similar_hits[:3]
+                    if float(sc.get("vector", 0.0)) >= 0.55 or float(sc.get("bm25", 0.0)) >= 0.45
+                ]
+                if top_candidates:
+                    try:
+                        from langchain_core.messages import HumanMessage
+
+                        judge_prompt = (
+                            "判断新记忆与已有记忆的关系，严格输出 JSON：\n"
+                            f"新记忆：{clean_content}\n"
+                            f"已有记忆：{json.dumps(top_candidates, ensure_ascii=False)}\n"
+                            "action 可选：ADD(独立新事实) | UPDATE(补充细节，给 merged_content) | "
+                            "SUPERSEDE(新事实推翻/更新旧事实，如搬家/换工作/状态变化) | NOOP(语义完全重复)。\n"
+                            '输出格式：{"action":"ADD","target_id":null,"merged_content":""}'
+                        )
+                        raw = str(llm_client.invoke([HumanMessage(content=judge_prompt)]).content).strip()
+                        if "```json" in raw:
+                            raw = raw.split("```json", 1)[1].split("```", 1)[0].strip()
+                        elif "```" in raw:
+                            raw = raw.split("```", 1)[1].split("```", 1)[0].strip()
+                        verdict = json.loads(raw)
+                        v_action = str(verdict.get("action", "ADD")).upper()
+                        v_tid = verdict.get("target_id")
+                        if v_action in ("UPDATE", "SUPERSEDE", "NOOP") and v_tid:
+                            matched = next((m for m, _ in similar_hits if m.id == v_tid), None)
+                            if matched is not None:
+                                action = v_action
+                                target_old = matched
+                                if verdict.get("merged_content"):
+                                    merged_content = str(verdict["merged_content"]).strip()
+                    except Exception as exc:
+                        logger.warning("[MemoryEvolution] LLM judge fallback to ADD: %s", exc)
+
+        if action == "NOOP" and target_old is not None:
+            target_old.access_count += 1
+            target_old.last_accessed = time.time()
+            self._persist_memory(user_id, target_old)
+            return target_old, "NOOP", None
+
+        if action == "UPDATE" and target_old is not None:
+            target_old.content = merged_content or clean_content
+            target_old.last_accessed = time.time()
+            target_old.access_count += 1
+            if temporal_data:
+                target_old.temporal_data = temporal_data
+            emb = self.embedding_service.get_embedding(target_old.content)
+            if emb is not None:
+                target_old.embedding = emb
+                if self.vector_store.enabled:
+                    self.vector_store.upsert_memory(user_id, target_old)
+                else:
+                    self._save_local_embedding(user_id, target_old.id, emb)
+            self._persist_memory(user_id, target_old)
+            return target_old, "UPDATE", None
+
+        # ADD or SUPERSEDE: create new memory
+        new_mem = self.add_memory(
+            user_id=user_id,
+            content=clean_content,
+            category=category,
+            emotion=emotion,
+            emotion_intensity=emotion_intensity,
+            importance=importance,
+            temporal_data=temporal_data,
+        )
+
+        superseded_id = None
+        if action == "SUPERSEDE" and target_old is not None and target_old.id != new_mem.id:
+            target_old.status = "superseded"
+            target_old.superseded_by = new_mem.id
+            self._persist_memory(user_id, target_old)
+            self.vector_store.delete_memory(user_id, target_old.id)
+            if knowledge_graph is not None:
+                knowledge_graph.mark_memory_superseded(user_id, target_old.id)
+            superseded_id = target_old.id
+            logger.info("[MemoryEvolution] Superseded %s -> %s", target_old.id, new_mem.id)
+
+        return new_mem, action, superseded_id
+
+    def list_superseded_memories(self, user_id: str) -> List[MemoryItem]:
+        """Return historical superseded memories for cognitive evolution inspection."""
+        return self.list_memories(user_id, status="superseded")
 
     def _count_active_memories(self, user_id: str) -> int:
         p = self.db.placeholder
@@ -709,9 +863,11 @@ class MemoryManager:
         layer_filter: Optional[int] = None,
         queries: Optional[List[str]] = None,
         mode: str = "hybrid_rerank",
+        graph_memory_ids: Optional[List[str]] = None,
+        adaptive_cutoff: bool = False,
         update_access_stats: bool = True,
     ) -> List[MemoryItem]:
-        """Run configurable retrieval (`bm25` | `vector` | `hybrid_rrf` | `hybrid_rerank`)."""
+        """Run configurable retrieval (`bm25` | `vector` | `hybrid_rrf` | `hybrid_rerank` | `hybrid_rerank_cutoff`)."""
         ranked_with_scores = self.search_memories_explained(
             user_id=user_id,
             query=query,
@@ -721,6 +877,8 @@ class MemoryManager:
             layer_filter=layer_filter,
             queries=queries,
             mode=mode,
+            graph_memory_ids=graph_memory_ids,
+            adaptive_cutoff=adaptive_cutoff,
             update_access_stats=update_access_stats,
         )
         return [item for item, _ in ranked_with_scores]
@@ -735,9 +893,14 @@ class MemoryManager:
         layer_filter: Optional[int] = None,
         queries: Optional[List[str]] = None,
         mode: str = "hybrid_rerank",
+        graph_memory_ids: Optional[List[str]] = None,
+        adaptive_cutoff: bool = False,
         update_access_stats: bool = True,
     ) -> List[Tuple[MemoryItem, Dict]]:
-        """Hybrid search returning `(MemoryItem, score_breakdown)` tuples."""
+        """3-Way Hybrid RAG (BM25 + Qdrant Vector + 2-Hop Graph) -> RRF -> Rerank -> Optional Adaptive Cutoff."""
+        effective_cutoff = adaptive_cutoff or (mode == "hybrid_rerank_cutoff")
+        effective_mode = "hybrid_rerank" if mode == "hybrid_rerank_cutoff" else mode
+
         memories = self.list_memories(
             user_id=user_id,
             status="active",
@@ -753,7 +916,6 @@ class MemoryManager:
         if not search_queries:
             return []
 
-        # Build BM25 index once for this user's candidate pool
         bm25_index = BM25Retriever([(m.id, m.content) for m in memories])
         local_embeddings: Optional[Dict[str, List[float]]] = None
 
@@ -761,9 +923,10 @@ class MemoryManager:
         channel_weights: List[float] = []
         bm25_best: Dict[str, float] = {}
         vector_best: Dict[str, float] = {}
+        graph_boost_ids = [mid for mid in (graph_memory_ids or []) if mid in memory_map]
 
-        use_bm25 = mode in ("bm25", "hybrid_rrf", "hybrid_rerank")
-        use_vector = mode in ("vector", "hybrid_rrf", "hybrid_rerank")
+        use_bm25 = effective_mode in ("bm25", "hybrid_rrf", "hybrid_rerank")
+        use_vector = effective_mode in ("vector", "hybrid_rrf", "hybrid_rerank")
 
         for q_idx, q in enumerate(search_queries):
             q_weight = 1.0 if q_idx == 0 else 0.75
@@ -797,17 +960,22 @@ class MemoryManager:
                         if score > vector_best.get(mid, 0.0):
                             vector_best[mid] = score
 
+        # 3rd Channel: Knowledge Graph 2-Hop Neighborhood (complementary boost, never hijacks BM25+Vector)
+        if graph_boost_ids and effective_mode in ("hybrid_rrf", "hybrid_rerank"):
+            ranked_lists.append(graph_boost_ids)
+            channel_weights.append(0.35)
+
         if not ranked_lists:
             return []
 
-        if mode == "bm25":
+        if effective_mode == "bm25":
             ordered_ids = sorted(bm25_best.keys(), key=lambda mid: bm25_best[mid], reverse=True)
             selected = [
                 (memory_map[mid], {"mode": "bm25", "bm25": round(bm25_best[mid], 4)})
                 for mid in ordered_ids[:limit]
                 if mid in memory_map
             ]
-        elif mode == "vector":
+        elif effective_mode == "vector":
             ordered_ids = sorted(vector_best.keys(), key=lambda mid: vector_best[mid], reverse=True)
             selected = [
                 (memory_map[mid], {"mode": "vector", "vector": round(vector_best[mid], 4)})
@@ -821,7 +989,7 @@ class MemoryManager:
                 for mid, score in rrf_scores.items()
                 if mid in memory_map
             ]
-            if mode == "hybrid_rrf":
+            if effective_mode == "hybrid_rrf":
                 candidates.sort(key=lambda x: x[0], reverse=True)
                 selected = [
                     (
@@ -831,6 +999,7 @@ class MemoryManager:
                             "rrf": round(score, 5),
                             "bm25": round(bm25_best.get(m.id, 0.0), 4),
                             "vector": round(vector_best.get(m.id, 0.0), 4),
+                            "graph_hit": 1 if m.id in graph_boost_ids else 0,
                         },
                     )
                     for score, m in candidates[:limit]
@@ -841,8 +1010,13 @@ class MemoryManager:
                     query=query,
                     bm25_scores=bm25_best,
                     vector_scores=vector_best,
+                    graph_ids=set(graph_boost_ids),
                 )
-                selected = reranked[:limit]
+                top_candidates = reranked[:limit]
+                if effective_cutoff and len(top_candidates) > 1:
+                    selected = self._apply_adaptive_cutoff(top_candidates)
+                else:
+                    selected = top_candidates
 
         if update_access_stats and selected:
             now = time.time()
@@ -857,6 +1031,40 @@ class MemoryManager:
                     )
 
         return selected
+
+    @staticmethod
+    def _apply_adaptive_cutoff(
+        ranked: List[Tuple[MemoryItem, Dict]],
+        min_relative_ratio: float = 0.86,
+        min_absolute_final: float = 0.65,
+        min_vector_ratio: float = 0.85,
+    ) -> List[Tuple[MemoryItem, Dict]]:
+        """Prune low-confidence tail candidates to maximize Context Precision without hurting Recall."""
+        if len(ranked) <= 1:
+            return ranked
+
+        top_bd = ranked[0][1]
+        top_final = float(top_bd.get("final", 0.0))
+        top_vec = float(top_bd.get("vector", 0.0))
+        top_bm25 = float(top_bd.get("bm25", 0.0))
+        kept = [ranked[0]]
+
+        for item, bd in ranked[1:]:
+            score = float(bd.get("final", 0.0))
+            vec = float(bd.get("vector", 0.0))
+            bm25 = float(bd.get("bm25", 0.0))
+
+            if score < min_absolute_final or score < top_final * min_relative_ratio:
+                continue
+
+            if top_vec > 0:
+                # Dense embeddings active: require strong semantic similarity close to top-1
+                if vec >= max(0.45, top_vec * min_vector_ratio):
+                    kept.append((item, bd))
+            elif top_bm25 > 0 and bm25 >= top_bm25 * 0.80:
+                kept.append((item, bd))
+
+        return kept
 
     def _ensure_local_embeddings(
         self, user_id: str, memories: List[MemoryItem]
@@ -918,12 +1126,15 @@ class MemoryManager:
         query: str,
         bm25_scores: Optional[Dict[str, float]] = None,
         vector_scores: Optional[Dict[str, float]] = None,
+        graph_ids: Optional[set] = None,
     ) -> List[Tuple[MemoryItem, Dict]]:
         now = time.time()
         query_emotion, _ = self.emotion_analyzer.analyze(query)
+        graph_set = graph_ids or set()
 
-        # Min-max normalize RRF scores so top-ranked candidates preserve discriminative margin
-        # instead of collapsing near 1.0 under flat k=60 tails.
+        # Optional external Cross-Encoder / Reranker API (e.g. SiliconFlow BGE-Reranker-v2-M3 / Jina)
+        external_scores = self._call_external_reranker(query, [m for _, m in candidates[:12]])
+
         rrf_vals = [c[0] for c in candidates]
         max_rrf = max(rrf_vals, default=1.0)
         min_rrf = min(rrf_vals, default=0.0)
@@ -941,14 +1152,17 @@ class MemoryManager:
             else:
                 norm_rrf = 1.0
 
-            # Blend normalized sparse/dense channel scores with RRF for sharper top-1 separation
             norm_bm25 = ((bm25_scores or {}).get(memory.id, 0.0) / max_bm25) if max_bm25 > 0 else 0.0
             norm_vec = ((vector_scores or {}).get(memory.id, 0.0) / max_vec) if max_vec > 0 else 0.0
             if max_bm25 > 0 and max_vec > 0:
                 channel_sim = 0.45 * norm_bm25 + 0.55 * norm_vec
             else:
                 channel_sim = max(norm_bm25, norm_vec)
-            relevance_score = 0.60 * norm_rrf + 0.40 * channel_sim
+
+            if memory.id in external_scores:
+                relevance_score = 0.55 * external_scores[memory.id] + 0.45 * (0.60 * norm_rrf + 0.40 * channel_sim)
+            else:
+                relevance_score = 0.60 * norm_rrf + 0.40 * channel_sim
 
             layer_enum = MemoryLayer(memory.layer) if memory.layer in (1, 2, 3) else MemoryLayer.REGULAR
             strength = layer_enum.get_forgetting_strength()
@@ -963,14 +1177,16 @@ class MemoryManager:
                     emotion_score = 0.25
 
             layer_weight = layer_enum.get_retrieval_weight()
+            graph_bonus = 0.04 if memory.id in graph_set else 0.0
 
-            # Relevance dominates (0.72), cognitive signals refine ordering & break ties (0.28)
-            final_score = (
+            final_score = min(
+                1.0,
                 relevance_score * 0.72
                 + time_score * 0.12
                 + emotion_score * 0.08
                 + memory.importance * 0.05
                 + layer_weight * 0.03
+                + graph_bonus,
             )
             breakdown = {
                 "mode": "hybrid_rerank",
@@ -983,11 +1199,44 @@ class MemoryManager:
                 "layer_weight": round(layer_weight, 4),
                 "bm25": round((bm25_scores or {}).get(memory.id, 0.0), 4),
                 "vector": round((vector_scores or {}).get(memory.id, 0.0), 4),
+                "graph_hit": 1 if memory.id in graph_set else 0,
             }
+            if memory.id in external_scores:
+                breakdown["cross_encoder"] = round(external_scores[memory.id], 4)
             scored.append((final_score, memory, breakdown))
 
         scored.sort(key=lambda x: x[0], reverse=True)
         return [(m, bd) for _, m, bd in scored]
+
+    @staticmethod
+    def _call_external_reranker(query: str, memories: List[MemoryItem]) -> Dict[str, float]:
+        """Optional Cross-Encoder Rerank API (e.g. SiliconFlow / Jina `/v1/rerank`)."""
+        api_url = os.environ.get("MEMGRAPH_RERANK_API_URL", "").strip()
+        api_key = os.environ.get("MEMGRAPH_RERANK_API_KEY", "").strip() or os.environ.get("SILICONFLOW_API_KEY", "").strip()
+        model = os.environ.get("MEMGRAPH_RERANK_MODEL", "BAAI/bge-reranker-v2-m3").strip()
+        if not api_url or not api_key or api_key.startswith("your_") or not memories:
+            return {}
+        try:
+            import requests
+
+            resp = requests.post(
+                api_url,
+                headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+                json={"model": model, "query": query, "documents": [m.content for m in memories]},
+                timeout=6.0,
+            )
+            if resp.status_code != 200:
+                return {}
+            data = resp.json()
+            out: Dict[str, float] = {}
+            for item in data.get("results", []):
+                idx = int(item.get("index", -1))
+                if 0 <= idx < len(memories):
+                    out[memories[idx].id] = float(item.get("relevance_score", 0.0))
+            return out
+        except Exception as exc:
+            logger.warning("[ExternalReranker] skipped: %s", exc)
+            return {}
 
     # ================================================================
     # Memory Lifecycle Management (Layer / Consolidate / Prune / Delete)

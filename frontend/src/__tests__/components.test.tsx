@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { render } from '@testing-library/react'
 import App from '../App'
+import KnowledgeGraphView from '../components/KnowledgeGraphView'
 
 const originalFetch = globalThis.fetch
 
@@ -46,5 +47,24 @@ describe('App', () => {
   it('should render MemGraph shell without crashing', () => {
     const { container } = render(<App />)
     expect(container.textContent).toContain('MemGraph')
+  })
+
+  it('should render KnowledgeGraphView nodes and edges', () => {
+    const { container } = render(
+      <KnowledgeGraphView
+        userId="u1"
+        onRefresh={() => {}}
+        graph={{
+          nodes: [
+            { id: 'n1', name: '用户', type: 'user', mentions: 3 },
+            { id: 'n2', name: '阿杰', type: 'person', mentions: 2 },
+          ],
+          edges: [{ id: 'e1', source: 'n1', relation: '好友是', target: 'n2', confidence: 0.9 }],
+          stats: { node_count: 2, edge_count: 1 },
+        }}
+      />
+    )
+    expect(container.textContent).toContain('阿杰')
+    expect(container.textContent).toContain('好友是')
   })
 })

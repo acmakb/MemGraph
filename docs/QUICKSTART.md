@@ -48,7 +48,15 @@ QDRANT_COLLECTION=memgraph_memory
 # LANGSMITH_API_KEY=lsv2_pt_xxx
 # LANGSMITH_PROJECT=memgraph-agent
 
-# 5. 可选：访问鉴权
+# 5. 可选：外部 Cross-Encoder Rerank API（不配置时默认使用内置通道融合重排）
+# MEMGRAPH_RERANK_API_URL=https://api.siliconflow.cn/v1/rerank
+# MEMGRAPH_RERANK_MODEL=BAAI/bge-reranker-v2-m3
+# MEMGRAPH_RERANK_API_KEY=your_rerank_api_key
+
+# 6. 可选：外部 MCP Server 列表（也可在前端「记忆图谱与工作台 -> MCP 工具」中动态添加）
+# MEMGRAPH_MCP_SERVERS=[]
+
+# 7. 可选：访问鉴权
 # MEMGRAPH_ACCESS_KEY=your-access-key
 # MEMGRAPH_ADMIN_KEY=your-admin-key
 ```
@@ -132,7 +140,7 @@ docker compose --profile full up -d --build
 MemGraph 通过 `FastMCP` 将长期记忆、用户档案、持久化待办、待审核列表和对话摘要暴露为标准 MCP Tools & Resources，与 FastAPI 后端共享同一套 PostgreSQL + Redis + Qdrant 数据底座：
 
 ```powershell
-cd E:\myprojects\giftia
+cd <path-to-MemGraph>
 uv run python backend/mcp_server.py
 ```
 
@@ -143,44 +151,50 @@ uv run python backend/mcp_server.py
   "mcpServers": {
     "memgraph-memory": {
       "command": "uv",
-      "args": ["run", "--directory", "E:/myprojects/giftia", "python", "backend/mcp_server.py"]
+      "args": ["run", "--directory", "/path/to/MemGraph", "python", "backend/mcp_server.py"]
     }
   }
 }
 ```
 
-暴露的 MCP 工具列表：
-- `search_memory(user_id, query, limit, mode)`
+暴露的 MCP 工具列表（兼容 MCP SDK v2 / v1）：
+- `search_memory(user_id, query, limit, mode)`（支持 `hybrid_rerank_cutoff` 等 5 种模式）
 - `add_memory(user_id, content, category, importance)`
+- `query_knowledge_graph(user_id, query, max_hops)`（2-Hop BFS 图谱关系查询）
+- `get_memory_graph(user_id, limit_nodes)`（导出用户完整实体关系图，同时暴露 `memgraph://graph/{user_id}` Resource）
 - `get_profile(user_id)` / `update_profile(user_id, fields)`
 - `create_todo(user_id, content, priority, due_date)` / `list_todos(user_id, status)` / `complete_todo(user_id, todo_id, done)`
 - `list_pending_reviews(user_id)`
 - `summarize_conversation(user_id, limit)`
 
+### 作为 MCP Client 接入外部 MCP Server
+
+在前端打开 **「记忆图谱与工作台 → MCP 工具」**（或调用 `POST /api/mcp/servers`），输入服务名、传输方式（`streamable_http` 或 `stdio`）与端点地址，MemGraph 将自动探测远程工具并注册到多步 ReAct Agent 中使用。
+
 ---
 
 ## 六、运行 RAG 检索消融评测与自动化测试
 
-### 1. 长期记忆 Hybrid RAG 消融评测（40 题 + 10 干扰项）
+### 1. 长期记忆 3-Way GraphRAG 消融评测（40 题 + 10 干扰项）
 
 ```powershell
 # 离线 BM25 / Hybrid 评测
 uv run python backend/eval_memory.py --k 5
 
-# 开启真实 Embedding 对比 BM25 vs Vector vs Hybrid RRF vs Hybrid Rerank
-uv run python backend/eval_memory.py --k 5 --with-embeddings --markdown docs/eval_report.md
+# 开启真实 Embedding 对比 5 种检索模式，并更新 docs/eval_report.md 与前端评测看板快照
+uv run python backend/eval_memory.py --k 5 --with-embeddings --markdown docs/eval_report.md --save-latest
 
 # 追加 LLM-as-a-Judge（Context Precision / Recall / Faithfulness）
-uv run python backend/eval_memory.py --k 5 --with-embeddings --llm-judge --judge-sample 10 --markdown docs/eval_report.md
+uv run python backend/eval_memory.py --k 5 --with-embeddings --llm-judge --judge-sample 10 --markdown docs/eval_report.md --save-latest
 ```
 
 ### 2. 前后端代码检查与测试
 
 ```powershell
-# 后端 Lint + 30 个单元测试
+# 后端 Lint + 37 个单元测试与集成测试
 uv run ruff check backend
 uv run pytest backend/tests/ -v
 
-# 前端 ESLint + TypeScript 构建 + Vitest 测试
+# 前端 ESLint + TypeScript 构建 + 17 个 Vitest 测试
 cd frontend && npm run lint && npm run build && npm run test
 ```

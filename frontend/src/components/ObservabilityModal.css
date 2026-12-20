@@ -223,3 +223,75 @@
 .obs-log-lvl--INFO { color: #38BDF8; }
 .obs-log-lvl--WARNING { color: #FBBF24; }
 .obs-log-lvl--ERROR { color: #F87171; }
+
+/* ── RAG Eval Charts ── */
+.obs-eval-bars {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.obs-eval-row {
+  padding: 12px 14px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--color-border);
+  background: var(--color-bg);
+}
+
+.obs-eval-row--best {
+  border-color: var(--color-accent);
+  box-shadow: 0 0 0 1px var(--color-accent-subtle);
+}
+
+.obs-eval-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+  font-size: 12.5px;
+  flex-wrap: wrap;
+}
+
+.obs-bar-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.obs-bar-item {
+  display: grid;
+  grid-template-columns: 76px 1fr 56px;
+  align-items: center;
+  gap: 10px;
+  font-size: 11.5px;
+  color: var(--color-text-dim);
+}
+
+.obs-bar-track {
+  height: 8px;
+  border-radius: 999px;
+  background: var(--color-border);
+  overflow: hidden;
+}
+
+.obs-bar-fill {
+  height: 100%;
+  border-radius: 999px;
+  transition: width 0.35s ease;
+}
+
+.obs-bar-fill--hit { background: linear-gradient(90deg, #6366F1, #4F46E5); }
+.obs-bar-fill--mrr { background: linear-gradient(90deg, #0EA5E9, #0284C7); }
+.obs-bar-fill--ndcg { background: linear-gradient(90deg, #10B981, #059669); }
+
+[data-theme='dark'] .obs-status--ok {
+  background: rgba(16, 185, 129, 0.2);
+  color: #6EE7B7;
+}
+
+[data-theme='dark'] .obs-status--error,
+[data-theme='dark'] .obs-status--timeout {
+  background: rgba(239, 68, 68, 0.2);
+  color: #FCA5A5;
+}

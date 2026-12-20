@@ -1,7 +1,7 @@
-"""MemGraph FastAPI Backend Server.
+"""MemGraph v3.0 FastAPI Backend Server.
 
 Run:
-    cd backend && python -m uvicorn server:app --host 127.0.0.1 --port 8000 --reload
+    uv run --directory backend uvicorn server:app --host 127.0.0.1 --port 8000 --reload
 """
 
 from __future__ import annotations
@@ -15,6 +15,7 @@ import sys
 import time
 from collections import defaultdict, deque
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from dotenv import load_dotenv
@@ -33,15 +34,19 @@ from agent_graph import (
     DEFAULT_ASSISTANT_PROMPT,
     MemoryGovernanceGraph,
     build_memgraph_workflow,
+    create_durable_checkpointer,
     get_dialogue_prompt,
     load_prompt_config,
     run_memgraph_streaming,
     save_prompt_config,
 )
+from agent_tools import build_user_tools
 from conversation_store import ConversationStore
 from database import DatabaseManager
 from file_processor import is_multimodal_model
+from knowledge_graph import KnowledgeGraphStore
 from llm_config import get_llm_client
+from mcp_client import MCPClientManager
 from memory_manager import MemoryManager
 from model_config import (
     PROVIDER_KEY_MAP,
@@ -65,8 +70,8 @@ from working_memory import WorkingMemoryStore
 logger = logging.getLogger("memgraph.server")
 DEFAULT_USER_ID = "default_user"
 
-ACCESS_KEY = os.environ.get("MEMGRAPH_ACCESS_KEY") or os.environ.get("GIFTIA_ACCESS_KEY", "")
-ADMIN_KEY = os.environ.get("MEMGRAPH_ADMIN_KEY") or os.environ.get("GIFTIA_ADMIN_KEY", "")
+ACCESS_KEY = os.environ.get("MEMGRAPH_ACCESS_KEY", "").strip()
+ADMIN_KEY = os.environ.get("MEMGRAPH_ADMIN_KEY", "").strip()
 
 _access_key_header = APIKeyHeader(name="X-Access-Key", auto_error=False)
 _admin_key_header = APIKeyHeader(name="X-Admin-Key", auto_error=False)
@@ -167,6 +172,8 @@ class MetricsMiddleware(BaseHTTPMiddleware):
             "/api/profile/",
             "/api/todos/",
             "/api/traces/",
+            "/api/graph/",
+            "/api/checkpoints/",
         ):
             if path.startswith(prefix):
                 path = f"{prefix}{{id}}"
@@ -185,45 +192,61 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
 
 
 # ================================================================
-# Application Lifespan & Dependency Container
+# Application Lifespan & Service Registry
 # ================================================================
 
 _app_state: Dict[str, Any] = {}
 
 
 def _init_runtime_services(use_external: bool = True, sqlite_path: str = "") -> None:
-    """Initialize shared pools, repositories, and compiled LangGraph workflows."""
     load_runtime_model_config()
     load_prompt_config()
 
     db = DatabaseManager(sqlite_path=sqlite_path, use_external=use_external)
     cache = RedisCache(url="" if not use_external else None)
     mm = MemoryManager(db=db, use_external=use_external)
+    kg = KnowledgeGraphStore(db=db)
     conv_store = ConversationStore(db=db, cache=cache)
     wm_store = WorkingMemoryStore(db=db, cache=cache)
     profile_mgr = ProfileManager(db=db, cache=cache)
     todo_store = TodoStore(db=db)
     obs_store = ObservabilityStore(db=db)
+    mcp_client = MCPClientManager(db=db)
+
+    checkpointer, checkpointer_cm, checkpointer_backend = create_durable_checkpointer(db)
 
     workflow = build_memgraph_workflow(
         memory_manager=mm,
         working_memory_store=wm_store,
         profile_manager=profile_mgr,
         todo_store=todo_store,
+        knowledge_graph=kg,
         conversation_store=conv_store,
+        mcp_client_manager=mcp_client,
+        checkpointer=checkpointer,
     )
-    governance = MemoryGovernanceGraph(memory_manager=mm)
+    governance = MemoryGovernanceGraph(
+        memory_manager=mm,
+        knowledge_graph=kg,
+        checkpointer=checkpointer,
+        checkpointer_backend=checkpointer_backend,
+    )
 
     _app_state.update(
         {
             "db": db,
             "cache": cache,
             "memory_manager": mm,
+            "knowledge_graph": kg,
             "conversation_store": conv_store,
             "working_memory_store": wm_store,
             "profile_manager": profile_mgr,
             "todo_store": todo_store,
             "observability_store": obs_store,
+            "mcp_client": mcp_client,
+            "checkpointer": checkpointer,
+            "checkpointer_cm": checkpointer_cm,
+            "checkpointer_backend": checkpointer_backend,
             "workflow": workflow,
             "governance": governance,
             "multimodal": is_multimodal_model(),
@@ -241,15 +264,21 @@ async def lifespan(app: FastAPI):
     mm_status = _app_state["memory_manager"].storage_status()
     cache_status = _app_state["cache"].status()
     logger.info(
-        "MemGraph Ready | Model=%s (%s) | DB=%s | Qdrant=%s | RedisCache=%s | LangSmith=%s",
+        "MemGraph v3 Ready | Model=%s (%s) | DB=%s | Checkpointer=%s | Qdrant=%s | RedisCache=%s",
         active["model"],
         active["provider"],
         db_status["driver"],
+        _app_state.get("checkpointer_backend", "memory"),
         "on" if mm_status["vector"].get("enabled") else "off",
         "on" if cache_status.get("enabled") else "off",
-        "on" if langsmith_status().get("enabled") else "off",
     )
     yield
+    cm = _app_state.get("checkpointer_cm")
+    if cm is not None:
+        try:
+            cm.__exit__(None, None, None)
+        except Exception:
+            pass
     db = _app_state.get("db")
     if db is not None:
         db.close()
@@ -258,8 +287,8 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="MemGraph API",
-    description="LangGraph-based Long-Term Memory Multi-Agent Personal Assistant API",
-    version="2.0.0",
+    description="LangGraph v3 Multi-Agent GraphRAG Memory Assistant API",
+    version="3.0.0",
     lifespan=lifespan,
 )
 
@@ -330,7 +359,12 @@ class ModelUpdateRequest(BaseModel):
 class MemorySearchRequest(BaseModel):
     query: str = Field(..., min_length=1, max_length=500)
     limit: int = Field(default=5, ge=1, le=20)
-    mode: str = Field(default="hybrid_rerank")
+    mode: str = Field(default="hybrid_rerank_cutoff")
+
+
+class GraphQueryRequest(BaseModel):
+    query: str = Field(..., min_length=1, max_length=500)
+    max_hops: int = Field(default=2, ge=1, le=3)
 
 
 class ReviewDecisionRequest(BaseModel):
@@ -348,23 +382,39 @@ class TodoUpdateRequest(BaseModel):
     done: bool
 
 
+class MCPServerCreateRequest(BaseModel):
+    name: str = Field(..., min_length=1, max_length=60)
+    transport: str = Field(default="streamable_http", pattern="^(streamable_http|stdio)$")
+    endpoint: str = Field(..., min_length=1, max_length=300)
+    enabled: bool = True
+
+
 # ================================================================
-# API: Chat (LangGraph SSE Streaming)
+# API: Chat (LangGraph v3 SSE Streaming + Disconnect Abort)
 # ================================================================
 
 
 @app.post("/api/chat/{user_id}", dependencies=[Depends(verify_access_key), Depends(rate_limit_chat)])
-async def chat(user_id: str, req: ChatRequest):
+async def chat(user_id: str, req: ChatRequest, request: Request):
     if not _has_valid_chat_key():
         active = get_active_model_config()
         key_name = PROVIDER_KEY_MAP.get(str(active["provider"]), "API_KEY")
         raise HTTPException(status_code=500, detail=f"未配置有效 API Key，请在 .env 中配置 {key_name}")
 
     uid = user_id.strip() or DEFAULT_USER_ID
+    cancel_event = asyncio.Event()
+
+    async def _watch_disconnect():
+        while not cancel_event.is_set():
+            if await request.is_disconnected():
+                cancel_event.set()
+                break
+            await asyncio.sleep(0.25)
 
     async def event_stream():
         reply = ""
         trace_id = None
+        watcher = asyncio.create_task(_watch_disconnect())
         try:
             async for chunk in run_memgraph_streaming(
                 workflow=_app_state["workflow"],
@@ -372,13 +422,17 @@ async def chat(user_id: str, req: ChatRequest):
                 memory_manager=_app_state["memory_manager"],
                 working_memory_store=_app_state["working_memory_store"],
                 profile_manager=_app_state["profile_manager"],
+                knowledge_graph=_app_state["knowledge_graph"],
                 observability_store=_app_state["observability_store"],
                 user_id=uid,
                 user_message=req.message,
                 conversation_id=req.conversation_id,
                 conversation_history=req.conversation_history,
                 image_data=req.image_data,
+                cancel_event=cancel_event,
             ):
+                if cancel_event.is_set():
+                    break
                 ctype = chunk.get("type")
                 if ctype == "token":
                     reply += chunk.get("text", "")
@@ -397,14 +451,18 @@ async def chat(user_id: str, req: ChatRequest):
                 uid,
                 req.conversation_id,
                 req.message,
-                reply,
+                reply or "（已中止生成）",
                 req.image_data,
                 trace_id,
             )
-            yield f"data: {json.dumps({'type': 'done', 'conversation_id': cid, 'trace_id': trace_id}, ensure_ascii=False)}\n\n"
+            if not cancel_event.is_set():
+                yield f"data: {json.dumps({'type': 'done', 'conversation_id': cid, 'trace_id': trace_id}, ensure_ascii=False)}\n\n"
         except Exception as exc:
             logger.error("Chat stream failed: %s", exc, exc_info=True)
             yield f"data: {json.dumps({'type': 'error', 'text': str(exc)}, ensure_ascii=False)}\n\n"
+        finally:
+            cancel_event.set()
+            watcher.cancel()
 
     return StreamingResponse(
         event_stream(),
@@ -418,7 +476,7 @@ async def chat(user_id: str, req: ChatRequest):
 
 
 # ================================================================
-# API: Conversations
+# API: Conversations & Users
 # ================================================================
 
 
@@ -467,11 +525,6 @@ async def delete_conversation(user_id: str, conv_id: str):
     return {"ok": True, "current_id": next_id}
 
 
-# ================================================================
-# API: Users
-# ================================================================
-
-
 @app.get("/api/users", dependencies=[Depends(verify_access_key)])
 async def get_users():
     mm: MemoryManager = _app_state["memory_manager"]
@@ -500,7 +553,7 @@ async def create_user(user_id: str = Query(..., min_length=1, max_length=50)):
 
 
 # ================================================================
-# API: Long-Term Memory, Hybrid RAG Debug & HITL Reviews
+# API: Memory, Evolution History, GraphRAG & HITL Reviews
 # ================================================================
 
 
@@ -542,25 +595,34 @@ async def get_memory_detail(user_id: str):
     for m in mm.list_memories(uid):
         layers[key_map.get(m.layer, "regular")].append(m.to_dict())
 
-    wm = wm_store.load(uid)
     return {
         "layers": layers,
-        "working_memory": wm,
+        "working_memory": wm_store.load(uid),
         "pending_reviews": mm.list_pending_reviews(uid),
+        "superseded": [m.to_dict() for m in mm.list_superseded_memories(uid)],
     }
+
+
+@app.get("/api/memory/{user_id}/history", dependencies=[Depends(verify_access_key)])
+async def get_memory_evolution_history(user_id: str):
+    uid = user_id.strip() or DEFAULT_USER_ID
+    mm: MemoryManager = _app_state["memory_manager"]
+    return {"superseded": [m.to_dict() for m in mm.list_superseded_memories(uid)]}
 
 
 @app.post("/api/memory/{user_id}/search", dependencies=[Depends(verify_access_key)])
 async def search_user_memory(user_id: str, req: MemorySearchRequest):
-    """Debug & playground endpoint returning Hybrid RAG results with explainable scores."""
     uid = user_id.strip() or DEFAULT_USER_ID
     mm: MemoryManager = _app_state["memory_manager"]
+    kg: KnowledgeGraphStore = _app_state["knowledge_graph"]
     t0 = time.perf_counter()
+    graph_res = kg.search_graph_context(uid, req.query, max_hops=2, limit=8)
     results = mm.search_memories_explained(
         user_id=uid,
         query=req.query,
         limit=req.limit,
         mode=req.mode,
+        graph_memory_ids=graph_res.get("linked_memory_ids", []),
         update_access_stats=False,
     )
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
@@ -568,8 +630,23 @@ async def search_user_memory(user_id: str, req: MemorySearchRequest):
         "query": req.query,
         "mode": req.mode,
         "latency_ms": elapsed_ms,
+        "graph_triples": graph_res.get("triples", []),
         "results": [{**m.to_dict(), "scores": scores} for m, scores in results],
     }
+
+
+@app.get("/api/graph/{user_id}", dependencies=[Depends(verify_access_key)])
+async def get_user_graph(user_id: str, limit_nodes: int = Query(default=80, ge=5, le=200)):
+    uid = user_id.strip() or DEFAULT_USER_ID
+    kg: KnowledgeGraphStore = _app_state["knowledge_graph"]
+    return kg.get_user_graph(uid, limit_nodes=limit_nodes)
+
+
+@app.post("/api/graph/{user_id}/query", dependencies=[Depends(verify_access_key)])
+async def query_user_graph(user_id: str, req: GraphQueryRequest):
+    uid = user_id.strip() or DEFAULT_USER_ID
+    kg: KnowledgeGraphStore = _app_state["knowledge_graph"]
+    return kg.search_graph_context(uid, req.query, max_hops=req.max_hops, limit=12)
 
 
 @app.patch("/api/memory/{user_id}/{memory_id}/layer", dependencies=[Depends(verify_access_key)])
@@ -596,8 +673,10 @@ async def clear_memories(user_id: str):
     uid = user_id.strip() or DEFAULT_USER_ID
     mm: MemoryManager = _app_state["memory_manager"]
     wm_store: WorkingMemoryStore = _app_state["working_memory_store"]
+    kg: KnowledgeGraphStore = _app_state["knowledge_graph"]
     mm.delete_user_memories(uid)
     wm_store.clear(uid)
+    kg.delete_user_graph(uid)
     return {"ok": True}
 
 
@@ -610,7 +689,6 @@ async def list_memory_reviews(user_id: str):
 
 @app.post("/api/memory/reviews/{review_id}/decision", dependencies=[Depends(verify_access_key)])
 async def decide_memory_review(review_id: str, req: ReviewDecisionRequest):
-    """Resume a paused LangGraph HITL `interrupt()` checkpoint with approve/reject."""
     governance: MemoryGovernanceGraph = _app_state["governance"]
     try:
         return governance.resolve_review(
@@ -625,7 +703,7 @@ async def decide_memory_review(review_id: str, req: ReviewDecisionRequest):
 
 
 # ================================================================
-# API: User Profile Card
+# API: User Profile & Persistent Todos
 # ================================================================
 
 
@@ -653,11 +731,6 @@ async def update_user_profile(user_id: str, updates: Dict[str, Any]):
         "profile": profile.to_dict(),
         "version": profile.version,
     }
-
-
-# ================================================================
-# API: Persistent Todos (Shared with Agent Tools & MCP)
-# ================================================================
 
 
 @app.get("/api/todos/{user_id}", dependencies=[Depends(verify_access_key)])
@@ -694,7 +767,51 @@ async def delete_todo(user_id: str, todo_id: str):
 
 
 # ================================================================
-# API: LLMOps Observability (Traces, Metrics, Logs)
+# API: MCP Client Management & Tool Catalog
+# ================================================================
+
+
+@app.get("/api/mcp/tools", dependencies=[Depends(verify_access_key)])
+async def list_mcp_tools(user_id: str = Query(default=DEFAULT_USER_ID)):
+    builtin = build_user_tools(
+        user_id=user_id,
+        memory_manager=_app_state["memory_manager"],
+        profile_manager=_app_state["profile_manager"],
+        todo_store=_app_state["todo_store"],
+        conversation_store=_app_state["conversation_store"],
+        knowledge_graph=_app_state["knowledge_graph"],
+    )
+    mcp_client: MCPClientManager = _app_state["mcp_client"]
+    servers = mcp_client.list_servers()
+    return {
+        "builtin_tools": [{"name": t.name, "description": t.description} for t in builtin],
+        "external_servers": servers,
+    }
+
+
+@app.post("/api/mcp/servers", dependencies=[Depends(verify_admin_key)])
+async def register_mcp_server(req: MCPServerCreateRequest):
+    mcp_client: MCPClientManager = _app_state["mcp_client"]
+    srv = mcp_client.register_server(
+        name=req.name,
+        transport=req.transport,
+        endpoint=req.endpoint,
+        enabled=req.enabled,
+    )
+    discovered = await mcp_client.probe_server_tools(srv) if req.enabled else []
+    return {"ok": True, "server": {**srv, "discovered_tools": discovered}}
+
+
+@app.delete("/api/mcp/servers/{name}", dependencies=[Depends(verify_admin_key)])
+async def delete_mcp_server(name: str):
+    mcp_client: MCPClientManager = _app_state["mcp_client"]
+    if not mcp_client.delete_server(name):
+        raise HTTPException(status_code=404, detail="MCP 服务不存在")
+    return {"ok": True}
+
+
+# ================================================================
+# API: LLMOps Observability, Checkpoints & RAG Eval Report
 # ================================================================
 
 
@@ -716,6 +833,50 @@ async def get_trace(trace_id: str):
     return trace
 
 
+@app.get("/api/checkpoints/{thread_id}", dependencies=[Depends(verify_access_key)])
+async def inspect_checkpoints(thread_id: str, limit: int = Query(default=10, ge=1, le=30)):
+    """Inspect durable LangGraph Checkpointer state snapshots for Time-Travel debugging."""
+    workflow = _app_state["workflow"]
+    config = {"configurable": {"thread_id": thread_id}}
+    snapshots = []
+    try:
+        for idx, state_snap in enumerate(workflow.get_state_history(config)):
+            if idx >= limit:
+                break
+            vals = state_snap.values if isinstance(state_snap.values, dict) else {}
+            snapshots.append(
+                {
+                    "checkpoint_id": state_snap.config.get("configurable", {}).get("checkpoint_id", ""),
+                    "next": list(state_snap.next or []),
+                    "created_at": getattr(state_snap, "created_at", None),
+                    "intent": vals.get("intent"),
+                    "retrieved_count": len(vals.get("retrieved_memories") or []),
+                    "tool_steps": vals.get("tool_step", 0),
+                    "workflow_log": vals.get("workflow_log", []),
+                }
+            )
+    except Exception as exc:
+        logger.warning("[Checkpoints] inspect failed: %s", exc)
+    return {
+        "thread_id": thread_id,
+        "backend": _app_state.get("checkpointer_backend", "memory"),
+        "snapshots": snapshots,
+    }
+
+
+@app.get("/api/eval/latest", dependencies=[Depends(verify_access_key)])
+async def get_latest_eval_report():
+    """Return latest structured RAG evaluation report JSON for UI visualization."""
+    json_path = Path(__file__).resolve().parent / "eval_latest.json"
+    if not json_path.exists():
+        return {"available": False, "report": None}
+    try:
+        data = json.loads(json_path.read_text(encoding="utf-8"))
+        return {"available": True, "report": data}
+    except Exception:
+        return {"available": False, "report": None}
+
+
 @app.get("/api/logs", dependencies=[Depends(verify_admin_key)])
 async def get_logs(limit: int = Query(default=200, ge=1, le=500)):
     return {"logs": _log_handler.get_logs()[-limit:]}
@@ -727,6 +888,7 @@ async def get_metrics():
     cache: Optional[RedisCache] = _app_state.get("cache")
     if cache is not None:
         snap["redis_cache"] = cache.status()
+    snap["checkpointer"] = _app_state.get("checkpointer_backend", "memory")
     return snap
 
 
@@ -829,7 +991,7 @@ async def health(deep: bool = Query(default=False)):
     result = {
         "status": "ok",
         "service": "MemGraph",
-        "version": "2.0.0",
+        "version": "3.0.0",
         "dependencies": {
             "llm": llm_status,
             "model": active["model"],
@@ -837,6 +999,7 @@ async def health(deep: bool = Query(default=False)):
         },
         "storage": {
             "database": _app_state["db"].status(),
+            "checkpointer": _app_state.get("checkpointer_backend", "memory"),
             "vector": mm.storage_status()["vector"],
             "embedding": mm.storage_status()["embedding"],
             "redis_cache": cache.status(),

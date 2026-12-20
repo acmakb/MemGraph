@@ -20,14 +20,11 @@ from typing import Iterator, Optional
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 
 def external_infra_disabled() -> bool:
-    return (
-        os.environ.get("MEMGRAPH_DISABLE_EXTERNAL_INFRA") == "1"
-        or os.environ.get("GIFTIA_DISABLE_EXTERNAL_INFRA") == "1"
-    )
+    return os.environ.get("MEMGRAPH_DISABLE_EXTERNAL_INFRA") == "1"
 
 
 def mask_database_url(url: str) -> str:
@@ -195,11 +192,50 @@ class DatabaseManager:
                 tags_json TEXT NOT NULL DEFAULT '[]',
                 temporal_json TEXT NOT NULL DEFAULT '{{}}',
                 status TEXT NOT NULL DEFAULT 'active',
+                superseded_by TEXT,
                 created_at {float_type} NOT NULL,
                 last_accessed {float_type} NOT NULL
             )
             """,
             "CREATE INDEX IF NOT EXISTS idx_memories_user_status ON memories(user_id, status, layer)",
+            f"""
+            CREATE TABLE IF NOT EXISTS memory_entities (
+                id TEXT PRIMARY KEY,
+                user_id TEXT NOT NULL,
+                name TEXT NOT NULL,
+                entity_type TEXT NOT NULL DEFAULT 'concept',
+                mention_count INTEGER NOT NULL DEFAULT 1,
+                created_at {float_type} NOT NULL,
+                updated_at {float_type} NOT NULL,
+                UNIQUE(user_id, name)
+            )
+            """,
+            "CREATE INDEX IF NOT EXISTS idx_entities_user ON memory_entities(user_id, mention_count DESC)",
+            f"""
+            CREATE TABLE IF NOT EXISTS memory_relations (
+                id TEXT PRIMARY KEY,
+                user_id TEXT NOT NULL,
+                source_entity_id TEXT NOT NULL,
+                relation TEXT NOT NULL,
+                target_entity_id TEXT NOT NULL,
+                source_memory_id TEXT,
+                confidence {float_type} NOT NULL DEFAULT 0.85,
+                status TEXT NOT NULL DEFAULT 'active',
+                created_at {float_type} NOT NULL,
+                updated_at {float_type} NOT NULL
+            )
+            """,
+            "CREATE INDEX IF NOT EXISTS idx_rel_user_src ON memory_relations(user_id, source_entity_id, status)",
+            "CREATE INDEX IF NOT EXISTS idx_rel_user_dst ON memory_relations(user_id, target_entity_id, status)",
+            f"""
+            CREATE TABLE IF NOT EXISTS mcp_servers (
+                name TEXT PRIMARY KEY,
+                transport TEXT NOT NULL DEFAULT 'streamable_http',
+                endpoint TEXT NOT NULL,
+                enabled {bool_type} NOT NULL DEFAULT {bool_default_false},
+                created_at {float_type} NOT NULL
+            )
+            """,
             f"""
             CREATE TABLE IF NOT EXISTS memory_embeddings_local (
                 memory_id TEXT PRIMARY KEY,
@@ -288,6 +324,14 @@ class DatabaseManager:
         with self.connection() as conn:
             for stmt in statements:
                 conn.execute(stmt)
+            # Idempotent v3 -> v4 column migration for existing DBs
+            if self.is_postgres:
+                conn.execute("ALTER TABLE memories ADD COLUMN IF NOT EXISTS superseded_by TEXT")
+            else:
+                cols = {r[1] for r in conn.execute("PRAGMA table_info(memories)").fetchall()}
+                if "superseded_by" not in cols:
+                    conn.execute("ALTER TABLE memories ADD COLUMN superseded_by TEXT")
+
             p = self.placeholder
             existing = conn.execute(
                 f"SELECT version FROM schema_migrations WHERE version = {p}",
@@ -296,7 +340,7 @@ class DatabaseManager:
             if not existing:
                 conn.execute(
                     f"INSERT INTO schema_migrations (version, applied_at, description) VALUES ({p}, {p}, {p})",
-                    (SCHEMA_VERSION, time.time(), "MemGraph normalized relational schema v3"),
+                    (SCHEMA_VERSION, time.time(), "MemGraph v4: GraphRAG entities/relations, memory evolution, MCP registry"),
                 )
 
     def ensure_user(self, user_id: str, display_name: str = "") -> None:

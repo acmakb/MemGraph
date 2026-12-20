@@ -277,3 +277,48 @@
   font-size: 14px;
   opacity: 0.7;
 }
+
+@keyframes spin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.spin {
+  animation: spin 1s linear infinite;
+}
+
+[data-theme='dark'] .hitl-review-card {
+  background: rgba(245, 158, 11, 0.12);
+  border-color: rgba(245, 158, 11, 0.35);
+}
+
+[data-theme='dark'] .hitl-review-badge {
+  color: #FCD34D;
+}
+
+[data-theme='dark'] .hitl-review-type {
+  background: rgba(245, 158, 11, 0.22);
+  color: #FDE68A;
+}
+
+[data-theme='dark'] .hitl-review-reason {
+  color: #FDE68A;
+}
+
+[data-theme='dark'] .hitl-btn--reject {
+  color: #FCD34D;
+}
+
+[data-theme='dark'] .hitl-btn--reject:hover:not(:disabled) {
+  background: rgba(245, 158, 11, 0.2);
+}
+
+[data-theme='dark'] .chat-error-banner {
+  background: rgba(239, 68, 68, 0.14);
+  border-color: rgba(239, 68, 68, 0.38);
+  color: #FCA5A5;
+}

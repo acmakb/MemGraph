@@ -1,7 +1,11 @@
 import { useCallback, useEffect, useState } from 'react'
+import { Edit3, History, Network, Plug, Save, Trash2, X } from 'lucide-react'
 import { api } from '../api'
 import { useStore } from '../store'
+import KnowledgeGraphView from './KnowledgeGraphView'
 import type {
+  KnowledgeGraphData,
+  MCPToolsResponse,
   MemoryDetail,
   MemoryDetailResponse,
   PendingReview,
@@ -14,7 +18,7 @@ interface Props {
   onClose: () => void
 }
 
-type TabKey = 'profile' | 'memories' | 'reviews' | 'todos'
+type TabKey = 'memories' | 'graph' | 'profile' | 'reviews' | 'todos' | 'mcp'
 
 const CATEGORY_LABELS: Record<string, string> = {
   emotion: '情感',
@@ -61,6 +65,13 @@ function getTemporalLabel(temporal: Record<string, unknown>): string | null {
   return null
 }
 
+function splitTags(raw: string): string[] {
+  return raw
+    .split(/[,，、\n]/)
+    .map((s) => s.trim())
+    .filter(Boolean)
+}
+
 export default function MemoryViewerModal({ onClose }: Props) {
   const userId = useStore((s) => s.userId)
   const resolveReviewStore = useStore((s) => s.resolveReview)
@@ -69,6 +80,8 @@ export default function MemoryViewerModal({ onClose }: Props) {
   const [activeTab, setActiveTab] = useState<TabKey>('memories')
   const [loading, setLoading] = useState(true)
   const [memoryData, setMemoryData] = useState<MemoryDetailResponse | null>(null)
+  const [graphData, setGraphData] = useState<KnowledgeGraphData | null>(null)
+  const [mcpData, setMcpData] = useState<MCPToolsResponse | null>(null)
   const [profile, setProfile] = useState<UserProfileData | null>(null)
   const [todos, setTodos] = useState<TodoItem[]>([])
   const [reviews, setReviews] = useState<PendingReview[]>([])
@@ -76,28 +89,50 @@ export default function MemoryViewerModal({ onClose }: Props) {
 
   // RAG Debugger state
   const [ragQuery, setRagQuery] = useState('')
-  const [ragMode, setRagMode] = useState('hybrid_rerank')
+  const [ragMode, setRagMode] = useState('hybrid_rerank_cutoff')
   const [ragResults, setRagResults] = useState<MemoryDetail[] | null>(null)
+  const [ragTriples, setRagTriples] = useState<
+    Array<{ source: string; relation: string; target: string; hop: number }>
+  >([])
   const [ragLatency, setRagLatency] = useState<number | null>(null)
   const [ragSearching, setRagSearching] = useState(false)
+  const [showSuperseded, setShowSuperseded] = useState(false)
+
+  // Review inline edits
+  const [reviewEdits, setReviewEdits] = useState<Record<string, string>>({})
 
   // Todo creation state
   const [newTodoText, setNewTodoText] = useState('')
   const [newTodoPriority, setNewTodoPriority] = useState('medium')
 
+  // External MCP server registration state
+  const [mcpName, setMcpName] = useState('')
+  const [mcpTransport, setMcpTransport] = useState<'streamable_http' | 'stdio'>('streamable_http')
+  const [mcpEndpoint, setMcpEndpoint] = useState('')
+  const [mcpBusy, setMcpBusy] = useState(false)
+  const [mcpNotice, setMcpNotice] = useState('')
+
   const loadAll = useCallback(async () => {
     setLoading(true)
     setError('')
     try {
-      const [memRes, profRes, todoRes] = await Promise.all([
+      const [memRes, profRes, todoRes, graphRes, mcpRes] = await Promise.allSettled([
         api.getMemoryDetail(userId),
         api.getUserProfile(userId),
         api.getTodos(userId),
+        api.getUserGraph(userId, 80),
+        api.getMCPTools(userId),
       ])
-      setMemoryData(memRes)
-      setReviews(memRes.pending_reviews || [])
-      setProfile(profRes.profile)
-      setTodos(todoRes.todos || [])
+      if (memRes.status === 'fulfilled') {
+        setMemoryData(memRes.value)
+        setReviews(memRes.value.pending_reviews || [])
+      } else {
+        throw memRes.reason
+      }
+      if (profRes.status === 'fulfilled') setProfile(profRes.value.profile)
+      if (todoRes.status === 'fulfilled') setTodos(todoRes.value.todos || [])
+      if (graphRes.status === 'fulfilled') setGraphData(graphRes.value)
+      if (mcpRes.status === 'fulfilled') setMcpData(mcpRes.value)
     } catch (e) {
       setError(e instanceof Error ? e.message : '加载失败')
     } finally {
@@ -117,11 +152,13 @@ export default function MemoryViewerModal({ onClose }: Props) {
     for (const m of memoryData.layers.regular ?? []) allMemories.push({ ...m, layerName: 'regular' })
     allMemories.sort((a, b) => b.created_at - a.created_at)
   }
+  const supersededMemories = memoryData?.superseded ?? []
 
   const handleRunRagSearch = async (e: React.FormEvent) => {
     e.preventDefault()
     if (!ragQuery.trim()) {
       setRagResults(null)
+      setRagTriples([])
       setRagLatency(null)
       return
     }
@@ -129,6 +166,7 @@ export default function MemoryViewerModal({ onClose }: Props) {
     try {
       const res = await api.searchMemory(userId, ragQuery.trim(), ragMode, 6)
       setRagResults(res.results)
+      setRagTriples(res.graph_triples || [])
       setRagLatency(res.latency_ms)
     } catch (err) {
       setError(err instanceof Error ? err.message : '检索失败')
@@ -148,7 +186,8 @@ export default function MemoryViewerModal({ onClose }: Props) {
   }
 
   const handleReviewDecision = async (reviewId: string, decision: 'approve' | 'reject') => {
-    await resolveReviewStore(reviewId, decision)
+    const edited = decision === 'approve' ? reviewEdits[reviewId] : undefined
+    await resolveReviewStore(reviewId, decision, edited)
     await loadAll()
   }
 
@@ -170,13 +209,56 @@ export default function MemoryViewerModal({ onClose }: Props) {
     await loadAll()
   }
 
+  const handleSaveProfile = async (updates: Record<string, unknown>) => {
+    await api.updateUserProfile(userId, updates)
+    await loadAll()
+  }
+
+  const handleRegisterMCP = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!mcpName.trim() || !mcpEndpoint.trim()) return
+    setMcpBusy(true)
+    setMcpNotice('')
+    try {
+      const res = await api.registerMCPServer(mcpName.trim(), mcpTransport, mcpEndpoint.trim())
+      setMcpName('')
+      setMcpEndpoint('')
+      setMcpNotice(
+        `已注册 ${res.server.name}，探测到 ${res.server.discovered_tools.length} 个远程工具`
+      )
+      await loadAll()
+    } catch (err) {
+      setMcpNotice(err instanceof Error ? `注册失败：${err.message}` : '注册失败')
+    } finally {
+      setMcpBusy(false)
+    }
+  }
+
+  const handleDeleteMCP = async (name: string) => {
+    setMcpBusy(true)
+    setMcpNotice('')
+    try {
+      await api.deleteMCPServer(name)
+      setMcpNotice(`已移除 MCP 服务 ${name}`)
+      await loadAll()
+    } catch (err) {
+      setMcpNotice(err instanceof Error ? `移除失败：${err.message}` : '移除失败')
+    } finally {
+      setMcpBusy(false)
+    }
+  }
+
   const openTodoCount = todos.filter((t) => !t.done).length
+  const graphNodeCount = graphData?.stats.node_count ?? 0
+  const mcpToolCount =
+    (mcpData?.builtin_tools.length ?? 0) +
+    (mcpData?.external_servers.reduce((acc, s) => acc + s.discovered_tools.length, 0) ?? 0)
 
   return (
     <div className="mem-viewer-overlay" onClick={onClose}>
       <div className="mem-viewer-content" onClick={(e) => e.stopPropagation()}>
         <div className="mem-viewer-header">
-          <span className="mem-viewer-title">记忆与工作台 · {userId}</span>
+          <span className="mem-viewer-title">记忆图谱与工作台 · {userId}</span>
           <button className="mem-viewer-close" onClick={onClose}>
             &times;
           </button>
@@ -206,6 +288,12 @@ export default function MemoryViewerModal({ onClose }: Props) {
             长期记忆 <span className="mem-tab-count">{allMemories.length}</span>
           </button>
           <button
+            className={`mem-tab ${activeTab === 'graph' ? 'mem-tab--active' : ''}`}
+            onClick={() => setActiveTab('graph')}
+          >
+            <Network size={13} /> 知识图谱 <span className="mem-tab-count">{graphNodeCount}</span>
+          </button>
+          <button
             className={`mem-tab ${activeTab === 'profile' ? 'mem-tab--active' : ''}`}
             onClick={() => setActiveTab('profile')}
           >
@@ -223,6 +311,12 @@ export default function MemoryViewerModal({ onClose }: Props) {
           >
             待办事项 <span className="mem-tab-count">{openTodoCount}</span>
           </button>
+          <button
+            className={`mem-tab ${activeTab === 'mcp' ? 'mem-tab--active' : ''}`}
+            onClick={() => setActiveTab('mcp')}
+          >
+            <Plug size={13} /> MCP 工具 <span className="mem-tab-count">{mcpToolCount}</span>
+          </button>
         </div>
 
         <div className="mem-viewer-body">
@@ -239,13 +333,15 @@ export default function MemoryViewerModal({ onClose }: Props) {
                   type="text"
                   value={ragQuery}
                   onChange={(e) => setRagQuery(e.target.value)}
-                  placeholder="Hybrid RAG 检索调试：输入问题对比召回与重排得分..."
+                  placeholder="3-Way GraphRAG 检索调试：对比 BM25 / Qdrant / 2-Hop 图谱与自适应截断..."
                   style={{
                     flex: 1,
                     minWidth: 200,
                     padding: '8px 12px',
                     borderRadius: 8,
                     border: '1px solid var(--color-border)',
+                    background: 'var(--color-bg)',
+                    color: 'var(--color-text)',
                     fontSize: 13,
                   }}
                 />
@@ -258,10 +354,12 @@ export default function MemoryViewerModal({ onClose }: Props) {
                     border: '1px solid var(--color-border)',
                     fontSize: 12,
                     background: 'var(--color-surface)',
+                    color: 'var(--color-text)',
                   }}
                 >
+                  <option value="hybrid_rerank_cutoff">GraphRAG + Adaptive Cutoff</option>
                   <option value="hybrid_rerank">Hybrid RRF + Rerank</option>
-                  <option value="hybrid_rrf">Hybrid RRF</option>
+                  <option value="hybrid_rrf">3-Way Hybrid RRF</option>
                   <option value="bm25">BM25 稀疏检索</option>
                   <option value="vector">Qdrant 向量检索</option>
                 </select>
@@ -285,6 +383,7 @@ export default function MemoryViewerModal({ onClose }: Props) {
                     onClick={() => {
                       setRagQuery('')
                       setRagResults(null)
+                      setRagTriples([])
                       setRagLatency(null)
                     }}
                     style={{
@@ -304,6 +403,28 @@ export default function MemoryViewerModal({ onClose }: Props) {
                   <div className="mem-section-title">
                     RAG 调试结果（模式：{ragMode} · 耗时 {ragLatency}ms · 命中 {ragResults.length} 条）
                   </div>
+                  {ragTriples.length > 0 && (
+                    <div
+                      style={{
+                        marginBottom: 10,
+                        padding: '8px 12px',
+                        borderRadius: 8,
+                        background: 'var(--color-accent-subtle)',
+                        fontSize: 12,
+                      }}
+                    >
+                      <div style={{ fontWeight: 700, marginBottom: 4, color: 'var(--color-accent)' }}>
+                        2-Hop 图谱关联路径（{ragTriples.length}）
+                      </div>
+                      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+                        {ragTriples.map((t, idx) => (
+                          <span key={idx} className="mem-tag">
+                            [{t.hop}-hop] {t.source} —{t.relation}→ {t.target}
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+                  )}
                   {ragResults.length === 0 ? (
                     <div className="mem-empty">未命中相关记忆</div>
                   ) : (
@@ -328,17 +449,82 @@ export default function MemoryViewerModal({ onClose }: Props) {
               )}
 
               {ragResults === null && (
-                <MemoryList
-                  memories={allMemories}
-                  onChangeLayer={handleChangeLayer}
-                  onDelete={handleDeleteMemory}
-                />
+                <>
+                  <MemoryList
+                    memories={allMemories}
+                    onChangeLayer={handleChangeLayer}
+                    onDelete={handleDeleteMemory}
+                  />
+
+                  {supersededMemories.length > 0 && (
+                    <div style={{ marginTop: 20 }}>
+                      <button
+                        type="button"
+                        onClick={() => setShowSuperseded((v) => !v)}
+                        style={{
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          gap: 6,
+                          fontSize: 12.5,
+                          fontWeight: 700,
+                          color: 'var(--color-text-dim)',
+                          marginBottom: 10,
+                        }}
+                      >
+                        <History size={14} />
+                        {showSuperseded ? '收起' : '查看'}历史演化归档（被矛盾更新取代：
+                        {supersededMemories.length} 条）
+                      </button>
+
+                      {showSuperseded && (
+                        <div className="mem-list">
+                          {supersededMemories.map((m) => (
+                            <div
+                              key={m.id}
+                              className="mem-card"
+                              style={{ opacity: 0.72, borderStyle: 'dashed' }}
+                            >
+                              <div className="mem-card-header">
+                                <span className="mem-layer-badge mem-layer--regular">已取代</span>
+                                <span className="mem-card-category">
+                                  {CATEGORY_LABELS[m.category] || m.category}
+                                </span>
+                                <span className="mem-card-time">{formatTime(m.created_at)}</span>
+                              </div>
+                              <div
+                                className="mem-card-content"
+                                style={{ textDecoration: 'line-through' }}
+                              >
+                                {m.content}
+                              </div>
+                              {m.superseded_by && (
+                                <div className="mem-card-meta">
+                                  <span className="mem-meta-count">
+                                    Superseded by: <code>{m.superseded_by}</code>
+                                  </span>
+                                </div>
+                              )}
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </>
               )}
             </div>
           )}
 
+          {!loading && !error && activeTab === 'graph' && (
+            <KnowledgeGraphView userId={userId} graph={graphData} onRefresh={loadAll} />
+          )}
+
           {!loading && !error && activeTab === 'profile' && profile && (
-            <ProfileView profile={profile} coreMemories={memoryData?.layers.core ?? []} />
+            <ProfileView
+              profile={profile}
+              coreMemories={memoryData?.layers.core ?? []}
+              onSaveProfile={handleSaveProfile}
+            />
           )}
 
           {!loading && !error && activeTab === 'reviews' && (
@@ -347,48 +533,68 @@ export default function MemoryViewerModal({ onClose }: Props) {
                 <div className="mem-empty">当前没有等待审批的敏感记忆</div>
               ) : (
                 <div className="mem-list">
-                  {reviews.map((rev) => (
-                    <div key={rev.id} className="mem-card">
-                      <div className="mem-card-header">
-                        <span className="mem-layer-badge mem-layer--important">
-                          {rev.sensitivity_type}
-                        </span>
-                        <span className="mem-card-time">{formatTime(rev.created_at)}</span>
-                      </div>
-                      <div className="mem-card-content">{rev.candidate_content}</div>
-                      <div style={{ fontSize: 12, color: 'var(--color-text-dim)', marginTop: 4 }}>
-                        原因：{rev.reason}
-                      </div>
-                      <div style={{ display: 'flex', gap: 8, marginTop: 10 }}>
-                        <button
-                          type="button"
-                          onClick={() => handleReviewDecision(rev.id, 'approve')}
+                  {reviews.map((rev) => {
+                    const draft = reviewEdits[rev.id] ?? rev.candidate_content
+                    return (
+                      <div key={rev.id} className="mem-card">
+                        <div className="mem-card-header">
+                          <span className="mem-layer-badge mem-layer--important">
+                            {rev.sensitivity_type}
+                          </span>
+                          <span className="mem-card-time">{formatTime(rev.created_at)}</span>
+                        </div>
+                        <div style={{ fontSize: 12, color: 'var(--color-text-dim)', marginBottom: 8 }}>
+                          原因：{rev.reason}（支持批准前手动脱敏编辑）
+                        </div>
+                        <input
+                          type="text"
+                          value={draft}
+                          onChange={(e) =>
+                            setReviewEdits((prev) => ({ ...prev, [rev.id]: e.target.value }))
+                          }
                           style={{
-                            padding: '5px 12px',
-                            borderRadius: 6,
-                            background: 'var(--color-success)',
-                            color: '#fff',
-                            fontSize: 12,
-                            fontWeight: 600,
-                          }}
-                        >
-                          批准写入
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => handleReviewDecision(rev.id, 'reject')}
-                          style={{
-                            padding: '5px 12px',
-                            borderRadius: 6,
+                            width: '100%',
+                            padding: '7px 10px',
+                            borderRadius: 8,
                             border: '1px solid var(--color-border)',
-                            fontSize: 12,
+                            background: 'var(--color-surface)',
+                            color: 'var(--color-text)',
+                            fontSize: 13,
+                            marginBottom: 10,
                           }}
-                        >
-                          拒绝丢弃
-                        </button>
+                        />
+                        <div style={{ display: 'flex', gap: 8 }}>
+                          <button
+                            type="button"
+                            disabled={!draft.trim()}
+                            onClick={() => handleReviewDecision(rev.id, 'approve')}
+                            style={{
+                              padding: '5px 12px',
+                              borderRadius: 6,
+                              background: 'var(--color-success)',
+                              color: '#fff',
+                              fontSize: 12,
+                              fontWeight: 600,
+                            }}
+                          >
+                            批准写入
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleReviewDecision(rev.id, 'reject')}
+                            style={{
+                              padding: '5px 12px',
+                              borderRadius: 6,
+                              border: '1px solid var(--color-border)',
+                              fontSize: 12,
+                            }}
+                          >
+                            拒绝丢弃
+                          </button>
+                        </div>
                       </div>
-                    </div>
-                  ))}
+                    )
+                  })}
                 </div>
               )}
             </div>
@@ -407,6 +613,8 @@ export default function MemoryViewerModal({ onClose }: Props) {
                     padding: '8px 12px',
                     borderRadius: 8,
                     border: '1px solid var(--color-border)',
+                    background: 'var(--color-bg)',
+                    color: 'var(--color-text)',
                     fontSize: 13,
                   }}
                 />
@@ -417,6 +625,8 @@ export default function MemoryViewerModal({ onClose }: Props) {
                     padding: '8px 10px',
                     borderRadius: 8,
                     border: '1px solid var(--color-border)',
+                    background: 'var(--color-surface)',
+                    color: 'var(--color-text)',
                     fontSize: 12,
                   }}
                 >
@@ -483,6 +693,157 @@ export default function MemoryViewerModal({ onClose }: Props) {
               )}
             </div>
           )}
+
+          {!loading && !error && activeTab === 'mcp' && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+              <div className="mem-section" style={{ marginBottom: 0 }}>
+                <div className="mem-section-title">
+                  注册外部 MCP Server（Streamable HTTP / stdio 热插拔）
+                </div>
+                <form
+                  onSubmit={handleRegisterMCP}
+                  style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginBottom: 8 }}
+                >
+                  <input
+                    type="text"
+                    value={mcpName}
+                    onChange={(e) => setMcpName(e.target.value)}
+                    placeholder="服务名称（如 github / docs）"
+                    style={{
+                      width: 150,
+                      padding: '8px 10px',
+                      borderRadius: 8,
+                      border: '1px solid var(--color-border)',
+                      background: 'var(--color-bg)',
+                      color: 'var(--color-text)',
+                      fontSize: 12.5,
+                    }}
+                  />
+                  <select
+                    value={mcpTransport}
+                    onChange={(e) =>
+                      setMcpTransport(e.target.value as 'streamable_http' | 'stdio')
+                    }
+                    style={{
+                      padding: '8px 10px',
+                      borderRadius: 8,
+                      border: '1px solid var(--color-border)',
+                      background: 'var(--color-surface)',
+                      color: 'var(--color-text)',
+                      fontSize: 12.5,
+                    }}
+                  >
+                    <option value="streamable_http">Streamable HTTP</option>
+                    <option value="stdio">stdio 命令</option>
+                  </select>
+                  <input
+                    type="text"
+                    value={mcpEndpoint}
+                    onChange={(e) => setMcpEndpoint(e.target.value)}
+                    placeholder={
+                      mcpTransport === 'streamable_http'
+                        ? 'http://localhost:8001/mcp'
+                        : 'uv run python path/to/mcp_server.py'
+                    }
+                    style={{
+                      flex: 1,
+                      minWidth: 220,
+                      padding: '8px 10px',
+                      borderRadius: 8,
+                      border: '1px solid var(--color-border)',
+                      background: 'var(--color-bg)',
+                      color: 'var(--color-text)',
+                      fontSize: 12.5,
+                    }}
+                  />
+                  <button
+                    type="submit"
+                    disabled={mcpBusy}
+                    style={{
+                      padding: '8px 14px',
+                      borderRadius: 8,
+                      background: 'var(--color-accent)',
+                      color: '#fff',
+                      fontSize: 12.5,
+                      fontWeight: 600,
+                    }}
+                  >
+                    {mcpBusy ? '连接中...' : '添加并探测'}
+                  </button>
+                </form>
+                {mcpNotice && (
+                  <div style={{ fontSize: 12, color: 'var(--color-accent)', marginBottom: 8 }}>
+                    {mcpNotice}
+                  </div>
+                )}
+
+                {mcpData && mcpData.external_servers.length > 0 ? (
+                  <div className="mem-list">
+                    {mcpData.external_servers.map((srv) => (
+                      <div key={srv.name} className="mem-card">
+                        <div className="mem-card-header">
+                          <span className="mem-layer-badge mem-layer--important">
+                            {srv.transport}
+                          </span>
+                          <strong>{srv.name}</strong>
+                          <code style={{ fontSize: 11.5, color: 'var(--color-text-dim)' }}>
+                            {srv.endpoint}
+                          </code>
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteMCP(srv.name)}
+                            style={{
+                              marginLeft: 'auto',
+                              color: 'var(--color-danger)',
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                              gap: 4,
+                              fontSize: 11.5,
+                            }}
+                          >
+                            <Trash2 size={12} /> 移除
+                          </button>
+                        </div>
+                        <div className="mem-card-tags">
+                          {srv.discovered_tools.length === 0 ? (
+                            <span className="mem-meta-count">暂未发现远程工具（可检查端点连通性）</span>
+                          ) : (
+                            srv.discovered_tools.map((t) => (
+                              <span key={t.name} className="mem-tag" title={t.description}>
+                                {t.name}
+                              </span>
+                            ))
+                          )}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <div style={{ fontSize: 12.5, color: 'var(--color-text-muted)' }}>
+                    尚未挂载外部 MCP Server。挂载后将自动转换为 LangChain StructuredTool 并接入多步 ReAct Agent。
+                  </div>
+                )}
+              </div>
+
+              <div className="mem-section" style={{ marginBottom: 0 }}>
+                <div className="mem-section-title">
+                  内置 Agent 工具集（{mcpData?.builtin_tools.length ?? 0} 个 · 同时作为 MCP Server 暴露）
+                </div>
+                <div className="mem-list">
+                  {(mcpData?.builtin_tools || []).map((t) => (
+                    <div key={t.name} className="mem-card">
+                      <div className="mem-card-header" style={{ marginBottom: 4 }}>
+                        <code style={{ fontWeight: 700, color: 'var(--color-accent)' }}>{t.name}</code>
+                      </div>
+                      <div style={{ fontSize: 12.5, color: 'var(--color-text-dim)' }}>
+                        {t.description}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </div>
+          )}
         </div>
       </div>
     </div>
@@ -492,11 +853,68 @@ export default function MemoryViewerModal({ onClose }: Props) {
 function ProfileView({
   profile,
   coreMemories,
+  onSaveProfile,
 }: {
   profile: UserProfileData
   coreMemories: MemoryDetail[]
+  onSaveProfile: (updates: Record<string, unknown>) => Promise<void>
 }) {
   const { identity, preferences, relationships, emotional_profile } = profile
+  const [editing, setEditing] = useState(false)
+  const [saving, setSaving] = useState(false)
+
+  const [name, setName] = useState(String(identity.name ?? ''))
+  const [age, setAge] = useState(identity.age != null ? String(identity.age) : '')
+  const [location, setLocation] = useState(String(identity.location ?? ''))
+  const [occupation, setOccupation] = useState(String(identity.occupation ?? ''))
+  const [hobbies, setHobbies] = useState(
+    Array.isArray(preferences.hobbies) ? preferences.hobbies.map(String).join('、') : ''
+  )
+  const [goals, setGoals] = useState(
+    Array.isArray(preferences.goals) ? preferences.goals.map(String).join('、') : ''
+  )
+  const [dislikes, setDislikes] = useState(
+    Array.isArray(preferences.dislikes) ? preferences.dislikes.map(String).join('、') : ''
+  )
+
+  const startEdit = () => {
+    setName(String(identity.name ?? ''))
+    setAge(identity.age != null ? String(identity.age) : '')
+    setLocation(String(identity.location ?? ''))
+    setOccupation(String(identity.occupation ?? ''))
+    setHobbies(Array.isArray(preferences.hobbies) ? preferences.hobbies.map(String).join('、') : '')
+    setGoals(Array.isArray(preferences.goals) ? preferences.goals.map(String).join('、') : '')
+    setDislikes(
+      Array.isArray(preferences.dislikes) ? preferences.dislikes.map(String).join('、') : ''
+    )
+    setEditing(true)
+  }
+
+  const handleSave = async (e: React.FormEvent) => {
+    e.preventDefault()
+    setSaving(true)
+    try {
+      const nextIdentity: Record<string, unknown> = {
+        name: name.trim() || null,
+        location: location.trim() || null,
+        occupation: occupation.trim() || null,
+      }
+      if (age.trim() && /^\d+$/.test(age.trim())) {
+        nextIdentity.age = Number(age.trim())
+      }
+      await onSaveProfile({
+        identity: nextIdentity,
+        preferences: {
+          hobbies: splitTags(hobbies),
+          goals: splitTags(goals),
+          dislikes: splitTags(dislikes),
+        },
+      })
+      setEditing(false)
+    } finally {
+      setSaving(false)
+    }
+  }
 
   const hasData = (obj: Record<string, unknown>) =>
     Object.values(obj).some(
@@ -510,78 +928,191 @@ function ProfileView({
     !hasData(emotional_profile) &&
     coreMemories.length === 0
 
-  if (isEmpty) {
-    return <div className="mem-empty">暂无结构化档案信息，随着对话推进将自动抽取并更新</div>
+  if (editing) {
+    const inputStyle = {
+      width: '100%',
+      padding: '7px 10px',
+      borderRadius: 8,
+      border: '1px solid var(--color-border)',
+      background: 'var(--color-bg)',
+      color: 'var(--color-text)',
+      fontSize: 13,
+    }
+    return (
+      <form onSubmit={handleSave} style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+        <div className="mem-section-title">编辑用户结构化档案</div>
+        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+          <label style={{ fontSize: 12, color: 'var(--color-text-dim)' }}>
+            称呼 / 姓名
+            <input style={inputStyle} value={name} onChange={(e) => setName(e.target.value)} />
+          </label>
+          <label style={{ fontSize: 12, color: 'var(--color-text-dim)' }}>
+            年龄
+            <input style={inputStyle} value={age} onChange={(e) => setAge(e.target.value)} />
+          </label>
+          <label style={{ fontSize: 12, color: 'var(--color-text-dim)' }}>
+            城市 / 所在地
+            <input
+              style={inputStyle}
+              value={location}
+              onChange={(e) => setLocation(e.target.value)}
+            />
+          </label>
+          <label style={{ fontSize: 12, color: 'var(--color-text-dim)' }}>
+            职业 / 专业
+            <input
+              style={inputStyle}
+              value={occupation}
+              onChange={(e) => setOccupation(e.target.value)}
+            />
+          </label>
+        </div>
+        <label style={{ fontSize: 12, color: 'var(--color-text-dim)' }}>
+          兴趣偏好（逗号或顿号分隔）
+          <input style={inputStyle} value={hobbies} onChange={(e) => setHobbies(e.target.value)} />
+        </label>
+        <label style={{ fontSize: 12, color: 'var(--color-text-dim)' }}>
+          长期目标（逗号或顿号分隔）
+          <input style={inputStyle} value={goals} onChange={(e) => setGoals(e.target.value)} />
+        </label>
+        <label style={{ fontSize: 12, color: 'var(--color-text-dim)' }}>
+          忌口 / 雷区（逗号或顿号分隔）
+          <input style={inputStyle} value={dislikes} onChange={(e) => setDislikes(e.target.value)} />
+        </label>
+        <div style={{ display: 'flex', gap: 8 }}>
+          <button
+            type="submit"
+            disabled={saving}
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: 6,
+              padding: '7px 14px',
+              borderRadius: 8,
+              background: 'var(--color-accent)',
+              color: '#fff',
+              fontSize: 12.5,
+              fontWeight: 600,
+            }}
+          >
+            <Save size={13} /> {saving ? '保存中...' : '保存档案'}
+          </button>
+          <button
+            type="button"
+            onClick={() => setEditing(false)}
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: 6,
+              padding: '7px 12px',
+              borderRadius: 8,
+              border: '1px solid var(--color-border)',
+              fontSize: 12.5,
+            }}
+          >
+            <X size={13} /> 取消
+          </button>
+        </div>
+      </form>
+    )
   }
 
   return (
     <div className="mem-profile">
-      {hasData(identity) && (
-        <div className="mem-section">
-          <div className="mem-section-title">基本信息</div>
-          <div className="mem-kv-grid">
-            {Object.entries(identity).map(([k, v]) =>
-              v ? (
-                <div key={k} className="mem-kv-item">
-                  <span className="mem-kv-key">{k}</span>
-                  <span className="mem-kv-val">{String(v)}</span>
-                </div>
-              ) : null
-            )}
-          </div>
-        </div>
-      )}
+      <div style={{ display: 'flex', justifyContent: 'flex-end', marginBottom: 10 }}>
+        <button
+          type="button"
+          onClick={startEdit}
+          style={{
+            display: 'inline-flex',
+            alignItems: 'center',
+            gap: 5,
+            padding: '5px 12px',
+            borderRadius: 8,
+            border: '1px solid var(--color-border)',
+            fontSize: 12,
+            fontWeight: 600,
+            color: 'var(--color-accent)',
+          }}
+        >
+          <Edit3 size={12} /> 编辑档案
+        </button>
+      </div>
 
-      {hasData(preferences) && (
-        <div className="mem-section">
-          <div className="mem-section-title">偏好与目标</div>
-          {Object.entries(preferences).map(([key, val]) => {
-            if (!val || (Array.isArray(val) && val.length === 0)) return null
-            const items = Array.isArray(val) ? val : [val]
-            return (
-              <div key={key} className="mem-pref-row">
-                <span className="mem-pref-key">{key}</span>
-                <div className="mem-pref-tags">
-                  {items.map((item, i) => (
-                    <span key={i} className="mem-pref-tag">
-                      {String(item)}
-                    </span>
-                  ))}
-                </div>
-              </div>
-            )
-          })}
+      {isEmpty ? (
+        <div className="mem-empty">
+          暂无结构化档案信息，随着对话推进将自动抽取，也可点击右上角手动编辑
         </div>
-      )}
-
-      {hasData(emotional_profile) && (
-        <div className="mem-section">
-          <div className="mem-section-title">状态特征</div>
-          {Object.entries(emotional_profile).map(([k, v]) =>
-            v ? (
-              <div key={k} className="mem-emo-row">
-                <span className="mem-emo-key">{k}</span>
-                <span className="mem-emo-val">
-                  {Array.isArray(v) ? v.join('、') : String(v)}
-                </span>
+      ) : (
+        <>
+          {hasData(identity) && (
+            <div className="mem-section">
+              <div className="mem-section-title">基本信息</div>
+              <div className="mem-kv-grid">
+                {Object.entries(identity).map(([k, v]) =>
+                  v ? (
+                    <div key={k} className="mem-kv-item">
+                      <span className="mem-kv-key">{k}</span>
+                      <span className="mem-kv-val">{String(v)}</span>
+                    </div>
+                  ) : null
+                )}
               </div>
-            ) : null
+            </div>
           )}
-        </div>
-      )}
 
-      {coreMemories.length > 0 && (
-        <div className="mem-section">
-          <div className="mem-section-title">核心记忆（永不自动遗忘）</div>
-          <div className="mem-core-list">
-            {coreMemories.map((m) => (
-              <div key={m.id} className="mem-core-card">
-                <span className="mem-core-emoji">{m.emotion_emoji}</span>
-                <span className="mem-core-content">{m.content}</span>
+          {hasData(preferences) && (
+            <div className="mem-section">
+              <div className="mem-section-title">偏好与目标</div>
+              {Object.entries(preferences).map(([key, val]) => {
+                if (!val || (Array.isArray(val) && val.length === 0)) return null
+                const items = Array.isArray(val) ? val : [val]
+                return (
+                  <div key={key} className="mem-pref-row">
+                    <span className="mem-pref-key">{key}</span>
+                    <div className="mem-pref-tags">
+                      {items.map((item, i) => (
+                        <span key={i} className="mem-pref-tag">
+                          {String(item)}
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                )
+              })}
+            </div>
+          )}
+
+          {hasData(emotional_profile) && (
+            <div className="mem-section">
+              <div className="mem-section-title">状态特征</div>
+              {Object.entries(emotional_profile).map(([k, v]) =>
+                v ? (
+                  <div key={k} className="mem-emo-row">
+                    <span className="mem-emo-key">{k}</span>
+                    <span className="mem-emo-val">
+                      {Array.isArray(v) ? v.join('、') : String(v)}
+                    </span>
+                  </div>
+                ) : null
+              )}
+            </div>
+          )}
+
+          {coreMemories.length > 0 && (
+            <div className="mem-section">
+              <div className="mem-section-title">核心记忆（永不自动遗忘）</div>
+              <div className="mem-core-list">
+                {coreMemories.map((m) => (
+                  <div key={m.id} className="mem-core-card">
+                    <span className="mem-core-emoji">{m.emotion_emoji}</span>
+                    <span className="mem-core-content">{m.content}</span>
+                  </div>
+                ))}
               </div>
-            ))}
-          </div>
-        </div>
+            </div>
+          )}
+        </>
       )}
     </div>
   )
@@ -650,6 +1181,7 @@ function MemoryList({
                   borderRadius: 6,
                   border: '1px solid var(--color-border)',
                   background: 'var(--color-surface)',
+                  color: 'var(--color-text)',
                 }}
               >
                 <option value={1}>核心层</option>

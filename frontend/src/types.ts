@@ -4,6 +4,15 @@ export interface ToolCallRecord {
   result?: string
   status?: 'running' | 'ok' | 'error'
   duration_ms?: number
+  step?: number
+}
+
+export interface DAGNodeProgress {
+  node: string
+  label: string
+  status: 'running' | 'done'
+  duration_ms?: number
+  summary?: string
 }
 
 export interface AgentTrace {
@@ -116,22 +125,105 @@ export interface TodoItem {
   updated_at: number
 }
 
+export interface GraphNode {
+  id: string
+  name: string
+  type: string
+  mentions: number
+  updated_at?: number
+}
+
+export interface GraphEdge {
+  id: string
+  source: string
+  relation: string
+  target: string
+  source_memory_id?: string | null
+  confidence: number
+}
+
+export interface KnowledgeGraphData {
+  nodes: GraphNode[]
+  edges: GraphEdge[]
+  stats: { node_count: number; edge_count: number }
+}
+
+export interface MCPToolMeta {
+  name: string
+  description: string
+  server?: string
+}
+
+export interface MCPServerItem {
+  name: string
+  transport: 'streamable_http' | 'stdio' | string
+  endpoint: string
+  enabled: boolean
+  created_at: number
+  discovered_tools: MCPToolMeta[]
+}
+
+export interface MCPToolsResponse {
+  builtin_tools: MCPToolMeta[]
+  external_servers: MCPServerItem[]
+}
+
+export interface EvalAblationRow {
+  mode: string
+  case_count: number
+  'hit@1': number
+  'hit@3': number
+  'hit@5'?: number
+  'recall@5'?: number
+  mrr: number
+  'ndcg@5'?: number
+  avg_returned?: number
+  avg_latency_ms: number
+  p95_latency_ms: number
+}
+
+export interface EvalReportData {
+  generated_at?: number
+  dataset_cases: number
+  distractor_count: number
+  embeddings_enabled: boolean
+  top_k: number
+  ablation: EvalAblationRow[]
+  llm_judge?: {
+    mode: string
+    evaluated_cases: number
+    avg_context_items: number
+    context_precision: number
+    context_recall: number
+    faithfulness: number
+  } | null
+}
+
 export interface SSEEvent {
   type:
     | 'status'
+    | 'node_start'
+    | 'node_end'
     | 'tool_call'
     | 'tool_result'
     | 'token'
     | 'reply'
     | 'trace'
     | 'memory_review'
+    | 'memory_evolution'
     | 'done'
     | 'error'
   text?: string
+  node?: string
+  label?: string
+  summary?: string
+  step?: number
   conversation_id?: string
   trace_id?: string
   trace?: AgentTrace
   reviews?: PendingReview[]
+  evolutions?: Array<{ action: string; memory_id: string; superseded_id?: string; content: string }>
+  triples_added?: number
   name?: string
   args?: Record<string, unknown>
   result?: string
@@ -158,6 +250,8 @@ export interface MemoryDetail {
   last_accessed: number
   is_consolidated: boolean
   layer?: number
+  status?: string
+  superseded_by?: string | null
   tags: string[]
   temporal_data: Record<string, unknown>
   scores?: Record<string, number | string>
@@ -178,6 +272,7 @@ export interface MemoryDetailResponse {
   }
   working_memory: WorkingMemory
   pending_reviews?: PendingReview[]
+  superseded?: MemoryDetail[]
 }
 
 export interface UserProfileData {
@@ -196,6 +291,7 @@ export interface UserProfileResponse {
 
 export interface MetricsSnapshot {
   uptime_seconds: number
+  checkpointer?: string
   endpoints: Array<{
     path: string
     requests_total: number
@@ -237,6 +333,7 @@ export interface HealthResponse {
   }
   storage?: {
     database?: { driver: string; healthy: boolean; external_configured: boolean }
+    checkpointer?: string
     vector?: { enabled: boolean; collection: string }
     embedding?: { enabled: boolean; model: string }
     redis_cache?: { enabled: boolean; hit_rate?: number }

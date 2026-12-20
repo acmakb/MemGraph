@@ -1,8 +1,12 @@
 import type {
   AgentTrace,
   Conversation,
+  EvalReportData,
   HealthResponse,
+  KnowledgeGraphData,
   LogEntry,
+  MCPServerItem,
+  MCPToolsResponse,
   MemoryDetail,
   MemoryDetailResponse,
   MemoryStats,
@@ -120,12 +124,37 @@ export const api = {
   searchMemory(
     userId: string,
     query: string,
-    mode = 'hybrid_rerank',
+    mode = 'hybrid_rerank_cutoff',
     limit = 6
-  ): Promise<{ query: string; mode: string; latency_ms: number; results: MemoryDetail[] }> {
+  ): Promise<{
+    query: string
+    mode: string
+    latency_ms: number
+    graph_triples?: Array<{ source: string; relation: string; target: string; hop: number }>
+    results: MemoryDetail[]
+  }> {
     return request(`/memory/${encodeURIComponent(userId)}/search`, {
       method: 'POST',
       body: JSON.stringify({ query, mode, limit }),
+    })
+  },
+
+  getUserGraph(userId: string, limitNodes = 80): Promise<KnowledgeGraphData> {
+    return request(`/graph/${encodeURIComponent(userId)}?limit_nodes=${limitNodes}`)
+  },
+
+  queryUserGraph(
+    userId: string,
+    query: string,
+    maxHops = 2
+  ): Promise<{
+    seed_entities: string[]
+    triples: Array<{ source: string; relation: string; target: string; hop: number }>
+    graph_context: string
+  }> {
+    return request(`/graph/${encodeURIComponent(userId)}/query`, {
+      method: 'POST',
+      body: JSON.stringify({ query, max_hops: maxHops }),
     })
   },
 
@@ -196,6 +225,25 @@ export const api = {
     })
   },
 
+  getMCPTools(userId: string): Promise<MCPToolsResponse> {
+    return request(`/mcp/tools?user_id=${encodeURIComponent(userId)}`)
+  },
+
+  registerMCPServer(
+    name: string,
+    transport: 'streamable_http' | 'stdio',
+    endpoint: string
+  ): Promise<{ ok: boolean; server: MCPServerItem }> {
+    return request('/mcp/servers', {
+      method: 'POST',
+      body: JSON.stringify({ name, transport, endpoint, enabled: true }),
+    })
+  },
+
+  deleteMCPServer(name: string) {
+    return request(`/mcp/servers/${encodeURIComponent(name)}`, { method: 'DELETE' })
+  },
+
   getModelConfig(): Promise<ModelConfig> {
     return request('/config/model')
   },
@@ -240,38 +288,32 @@ export const api = {
     return request('/metrics')
   },
 
+  getLatestEvalReport(): Promise<{ available: boolean; report: EvalReportData | null }> {
+    return request('/eval/latest')
+  },
+
   async *sendMessage(
     userId: string,
     message: string,
     conversationId: string | null,
     history: Message[],
-    imageData?: string
+    imageData?: string,
+    signal?: AbortSignal
   ): AsyncGenerator<SSEEvent> {
-    const controller = new AbortController()
-    const timeoutId = setTimeout(() => controller.abort(), 90000)
-
-    let res: Response
-    try {
-      res = await fetch(`${BASE}/chat/${encodeURIComponent(userId)}`, {
-        method: 'POST',
-        headers: buildHeaders(),
-        body: JSON.stringify({
-          message,
-          conversation_id: conversationId,
-          conversation_history: history.map((m) => ({
-            role: m.role,
-            content: m.content,
-          })),
-          image_data: imageData || null,
-        }),
-        signal: controller.signal,
-      })
-    } catch (e) {
-      clearTimeout(timeoutId)
-      const isTimeout = e instanceof DOMException && e.name === 'AbortError'
-      throw new Error(isTimeout ? '连接超时，请检查网络或模型响应速度' : (e as Error).message)
-    }
-    clearTimeout(timeoutId)
+    const res = await fetch(`${BASE}/chat/${encodeURIComponent(userId)}`, {
+      method: 'POST',
+      headers: buildHeaders(),
+      body: JSON.stringify({
+        message,
+        conversation_id: conversationId,
+        conversation_history: history.map((m) => ({
+          role: m.role,
+          content: m.content,
+        })),
+        image_data: imageData || null,
+      }),
+      signal,
+    })
 
     if (!res.ok) {
       throw new Error(await res.text())
@@ -283,25 +325,29 @@ export const api = {
     const decoder = new TextDecoder()
     let buffer = ''
 
-    while (true) {
-      const { done, value } = await reader.read()
-      if (done) break
+    try {
+      while (true) {
+        const { done, value } = await reader.read()
+        if (done) break
 
-      buffer += decoder.decode(value, { stream: true })
-      const lines = buffer.split('\n')
-      buffer = lines.pop() || ''
+        buffer += decoder.decode(value, { stream: true })
+        const lines = buffer.split('\n')
+        buffer = lines.pop() || ''
 
-      for (const line of lines) {
-        if (line.startsWith('data: ')) {
-          const data = line.slice(6).trim()
-          if (!data || data === '[DONE]') continue
-          try {
-            yield JSON.parse(data) as SSEEvent
-          } catch {
-            /* skip malformed SSE chunk */
+        for (const line of lines) {
+          if (line.startsWith('data: ')) {
+            const data = line.slice(6).trim()
+            if (!data || data === '[DONE]') continue
+            try {
+              yield JSON.parse(data) as SSEEvent
+            } catch {
+              /* skip malformed chunk */
+            }
           }
         }
       }
+    } finally {
+      reader.releaseLock()
     }
 
     if (buffer.trim()) {
@@ -312,7 +358,7 @@ export const api = {
           try {
             yield JSON.parse(data) as SSEEvent
           } catch {
-            /* skip malformed SSE chunk */
+            /* skip */
           }
         }
       }

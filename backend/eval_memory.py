@@ -1,13 +1,10 @@
-"""MemGraph Long-Term Memory RAG Evaluation & Ablation Benchmark.
+"""MemGraph v3.0 Long-Term Memory GraphRAG Evaluation & Ablation Benchmark.
 
 Run offline BM25 / Hybrid benchmark:
-    python backend/eval_memory.py --k 5
+    uv run python backend/eval_memory.py --k 5
 
-Run full ablation with live Embedding + Qdrant (requires API key in .env):
-    python backend/eval_memory.py --k 5 --with-embeddings --markdown docs/eval_report.md
-
-Run RAGAS-style LLM-as-a-Judge (Context Precision / Recall / Faithfulness):
-    python backend/eval_memory.py --k 5 --with-embeddings --llm-judge --judge-sample 10
+Run full ablation with live Embedding + Adaptive Cutoff + Before/After LLM-as-a-Judge:
+    uv run python backend/eval_memory.py --k 5 --with-embeddings --llm-judge --judge-sample 10 --markdown docs/eval_report.md
 """
 
 from __future__ import annotations
@@ -46,6 +43,7 @@ def compute_ndcg_at_k(relevances: List[int], k: int) -> float:
 
 def evaluate_mode(
     manager,
+    kg,
     user_id: str,
     cases: List[Dict[str, Any]],
     mode: str,
@@ -57,20 +55,30 @@ def evaluate_mode(
     mrr_sum = 0.0
     recall_sum = 0.0
     ndcg_sum = 0.0
+    returned_counts: List[int] = []
     latencies: List[float] = []
     details: List[Dict[str, Any]] = []
 
+    use_graph = mode in ("hybrid_rrf", "hybrid_rerank", "hybrid_rerank_cutoff")
+
     for case in cases:
         t0 = time.perf_counter()
+        graph_ids: List[str] = []
+        if use_graph and kg is not None:
+            g = kg.search_graph_context(user_id, case["query"], max_hops=2, limit=6)
+            graph_ids = g.get("linked_memory_ids", [])
+
         results = manager.search_memories(
             user_id=user_id,
             query=case["query"],
             limit=k,
             mode=mode,
+            graph_memory_ids=graph_ids,
             update_access_stats=False,
         )
         lat_ms = (time.perf_counter() - t0) * 1000.0
         latencies.append(lat_ms)
+        returned_counts.append(len(results))
 
         expected = case["expected_terms"]
         first_hit_rank = 0
@@ -108,6 +116,7 @@ def evaluate_mode(
                 "expected_terms": expected,
                 "hit": first_hit_rank > 0,
                 "rank": first_hit_rank or None,
+                "returned": len(results),
                 "recall": round(recall, 3),
                 "latency_ms": round(lat_ms, 2),
                 "top_results": [m.content for m in results[:3]],
@@ -126,6 +135,7 @@ def evaluate_mode(
         f"recall@{k}": round(recall_sum / n, 4),
         "mrr": round(mrr_sum / n, 4),
         f"ndcg@{k}": round(ndcg_sum / n, 4),
+        "avg_returned": round(sum(returned_counts) / n, 2),
         "avg_latency_ms": round(sum(latencies) / n, 2),
         "p95_latency_ms": round(sorted_lat[p95_idx] if sorted_lat else 0.0, 2),
         "details": details,
@@ -134,9 +144,11 @@ def evaluate_mode(
 
 def run_llm_judge(
     manager,
+    kg,
     user_id: str,
     cases: List[Dict[str, Any]],
     k: int,
+    mode: str = "hybrid_rerank_cutoff",
     sample_size: int = 10,
 ) -> Dict[str, Any]:
     """RAGAS-style LLM-as-a-Judge evaluating Context Precision, Context Recall & Faithfulness."""
@@ -148,15 +160,19 @@ def run_llm_judge(
     precisions: List[float] = []
     recalls: List[float] = []
     faithfulness_scores: List[float] = []
+    ctx_counts: List[int] = []
 
     for case in subset:
+        g = kg.search_graph_context(user_id, case["query"], max_hops=2, limit=6) if kg else {}
         retrieved = manager.search_memories(
             user_id=user_id,
             query=case["query"],
             limit=k,
-            mode="hybrid_rerank",
+            mode=mode,
+            graph_memory_ids=g.get("linked_memory_ids", []),
             update_access_stats=False,
         )
+        ctx_counts.append(len(retrieved))
         context_text = "\n".join(f"- {m.content}" for m in retrieved) or "（无召回记忆）"
         gen_prompt = (
             f"仅根据以下召回记忆回答用户问题，严禁编造未提及信息：\n{context_text}\n\n"
@@ -165,7 +181,7 @@ def run_llm_judge(
         answer = str(llm.invoke([HumanMessage(content=gen_prompt)]).content).strip()
 
         judge_prompt = f"""你是严格的 RAG 评测裁判。根据以下信息打分（均在 0.0 到 1.0 之间），严格输出 JSON：
-- context_precision: 召回记忆中与问题相关内容的占比及靠前程度
+- context_precision: 召回记忆中与问题真正相关内容的占比（若只召回了 1 条且高度相关应给 1.0）
 - context_recall: 召回记忆是否完整覆盖了标准事实
 - faithfulness: 生成回答是否完全忠实于召回记忆、无幻觉
 
@@ -191,7 +207,9 @@ def run_llm_judge(
 
     cnt = max(len(faithfulness_scores), 1)
     return {
+        "mode": mode,
         "evaluated_cases": len(faithfulness_scores),
+        "avg_context_items": round(sum(ctx_counts) / max(len(ctx_counts), 1), 2),
         "context_precision": round(sum(precisions) / cnt, 4),
         "context_recall": round(sum(recalls) / cnt, 4),
         "faithfulness": round(sum(faithfulness_scores) / cnt, 4),
@@ -200,22 +218,22 @@ def run_llm_judge(
 
 def render_markdown_report(report: Dict[str, Any], k: int) -> str:
     lines = [
-        "# MemGraph Long-Term Memory RAG Evaluation Report",
+        "# MemGraph v3.0 GraphRAG & Hybrid Memory Evaluation Report",
         "",
         f"- **Dataset**: `{report['dataset_cases']}` eval cases + `{report['distractor_count']}` distractors",
         f"- **Embeddings Enabled**: `{report['embeddings_enabled']}`",
         f"- **Top-K**: `{k}`",
         "",
-        "## Retrieval Ablation Study",
+        "## Retrieval Ablation Study (BM25 vs Vector vs 3-Way GraphRAG RRF vs Adaptive Cutoff)",
         "",
-        f"| Mode | Hit@1 | Hit@3 | Hit@{k} | Recall@{k} | MRR | NDCG@{k} | Avg Latency (ms) | P95 Latency (ms) |",
+        f"| Mode | Hit@1 | Hit@3 | Hit@{k} | Recall@{k} | MRR | NDCG@{k} | Avg Items | Avg Latency (ms) |",
         "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
     ]
     for m in report["ablation"]:
         lines.append(
             f"| `{m['mode']}` | {m['hit@1']:.2%} | {m['hit@3']:.2%} | {m[f'hit@{k}']:.2%} | "
             f"{m[f'recall@{k}']:.2%} | {m['mrr']:.4f} | {m[f'ndcg@{k}']:.4f} | "
-            f"{m['avg_latency_ms']:.2f} | {m['p95_latency_ms']:.2f} |"
+            f"{m['avg_returned']:.2f} | {m['avg_latency_ms']:.2f} |"
         )
 
     if report.get("llm_judge"):
@@ -223,9 +241,9 @@ def render_markdown_report(report: Dict[str, Any], k: int) -> str:
         lines.extend(
             [
                 "",
-                "## End-to-End Generation Quality (LLM-as-a-Judge / RAGAS-style)",
+                f"## End-to-End Generation Quality (`{j['mode']}` · LLM-as-a-Judge)",
                 "",
-                f"- **Evaluated Sample**: `{j['evaluated_cases']}` cases",
+                f"- **Evaluated Sample**: `{j['evaluated_cases']}` cases (avg `{j['avg_context_items']}` memories injected/query)",
                 f"- **Context Precision**: `{j['context_precision']:.2%}`",
                 f"- **Context Recall**: `{j['context_recall']:.2%}`",
                 f"- **Faithfulness**: `{j['faithfulness']:.2%}`",
@@ -241,6 +259,7 @@ def run_benchmark(
     llm_judge: bool = False,
     judge_sample: int = 10,
     dataset_path: Optional[Path] = None,
+    save_latest_json: bool = False,
 ) -> Dict[str, Any]:
     if not with_embeddings:
         os.environ["MEMGRAPH_DISABLE_EMBEDDING"] = "1"
@@ -249,6 +268,7 @@ def run_benchmark(
         os.environ.pop("MEMGRAPH_DISABLE_EXTERNAL_INFRA", None)
 
     from database import DatabaseManager
+    from knowledge_graph import KnowledgeGraphStore, extract_triples_rule_based
     from memory_manager import EmbeddingService, EmotionType, MemoryCategory, MemoryManager
     from vector_store import QdrantMemoryVectorStore
 
@@ -259,60 +279,71 @@ def run_benchmark(
     with tempfile.TemporaryDirectory() as tmpdir:
         db = DatabaseManager(sqlite_path=os.path.join(tmpdir, "eval.db"), use_external=False)
         emb = EmbeddingService(disable=(not with_embeddings))
-        # Use local vector fallback inside isolated temp DB so eval never pollutes production Qdrant
         vs = QdrantMemoryVectorStore(url="")
+        kg = KnowledgeGraphStore(db=db)
         manager = MemoryManager(db=db, vector_store=vs, embedding_service=emb)
         user_id = "benchmark_user"
 
         for d in distractors:
-            manager.add_memory(
+            m = manager.add_memory(
                 user_id=user_id,
                 content=d["content"],
                 category=MemoryCategory.from_string(d.get("category", "fact")),
                 emotion=EmotionType.from_string(d.get("emotion", "neutral")),
                 importance=float(d.get("importance", 0.35)),
             )
+            kg.upsert_triples(user_id, extract_triples_rule_based(d["content"]), source_memory_id=m.id)
 
         for c in cases:
-            manager.add_memory(
+            m = manager.add_memory(
                 user_id=user_id,
                 content=c["memory"],
                 category=MemoryCategory.from_string(c.get("category", "fact")),
                 emotion=EmotionType.from_string(c.get("emotion", "neutral")),
                 importance=float(c.get("importance", 0.75)),
             )
+            kg.upsert_triples(user_id, extract_triples_rule_based(c["memory"]), source_memory_id=m.id)
 
-        modes = ["bm25", "vector", "hybrid_rrf", "hybrid_rerank"] if emb.enabled else ["bm25", "hybrid_rrf", "hybrid_rerank"]
-        ablation = [evaluate_mode(manager, user_id, cases, mode, k) for mode in modes]
+        modes = (
+            ["bm25", "vector", "hybrid_rrf", "hybrid_rerank", "hybrid_rerank_cutoff"]
+            if emb.enabled
+            else ["bm25", "hybrid_rrf", "hybrid_rerank", "hybrid_rerank_cutoff"]
+        )
+        ablation = [evaluate_mode(manager, kg, user_id, cases, mode, k) for mode in modes]
 
         judge_res = None
         if llm_judge:
-            judge_res = run_llm_judge(manager, user_id, cases, k, sample_size=judge_sample)
+            judge_res = run_llm_judge(
+                manager, kg, user_id, cases, k, mode="hybrid_rerank_cutoff", sample_size=judge_sample
+            )
 
         db.close()
 
-    return {
+    result = {
+        "generated_at": time.time(),
         "dataset_cases": len(cases),
         "distractor_count": len(distractors),
         "embeddings_enabled": emb.enabled,
         "top_k": k,
-        "ablation": [
-            {key: val for key, val in row.items() if key != "details"}
-            for row in ablation
-        ],
+        "ablation": [{key: val for key, val in row.items() if key != "details"} for row in ablation],
         "llm_judge": judge_res,
-        "details_by_mode": {row["mode"]: row["details"] for row in ablation},
     }
+    if save_latest_json:
+        (BACKEND_DIR / "eval_latest.json").write_text(
+            json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+    return result
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="MemGraph Hybrid RAG Evaluation Suite")
+    parser = argparse.ArgumentParser(description="MemGraph v3.0 GraphRAG Evaluation Suite")
     parser.add_argument("--k", type=int, default=5)
-    parser.add_argument("--with-embeddings", action="store_true", help="Enable live Embedding API for dense+hybrid ablation")
-    parser.add_argument("--llm-judge", action="store_true", help="Run LLM-as-a-Judge (Context Precision/Recall/Faithfulness)")
+    parser.add_argument("--with-embeddings", action="store_true")
+    parser.add_argument("--llm-judge", action="store_true")
     parser.add_argument("--judge-sample", type=int, default=10)
-    parser.add_argument("--json", action="store_true", help="Print JSON output only")
-    parser.add_argument("--markdown", type=str, default="", help="Write Markdown report to file")
+    parser.add_argument("--json", action="store_true")
+    parser.add_argument("--markdown", type=str, default="")
+    parser.add_argument("--save-latest", action="store_true", help="Write backend/eval_latest.json for UI")
     args = parser.parse_args()
 
     report = run_benchmark(
@@ -320,6 +351,7 @@ def main() -> None:
         with_embeddings=args.with_embeddings,
         llm_judge=args.llm_judge,
         judge_sample=args.judge_sample,
+        save_latest_json=args.save_latest or bool(args.markdown),
     )
 
     if args.markdown:

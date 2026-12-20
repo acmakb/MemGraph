@@ -39,6 +39,9 @@ vi.mock('../api', () => ({
       .mockResolvedValue({ prompt: '默认', default_prompt: '默认', is_custom: false }),
     updatePromptConfig: vi.fn().mockResolvedValue({ ok: true, prompt: '自定义', is_custom: true }),
     getLogs: vi.fn().mockResolvedValue({ logs: [] }),
+    getUserGraph: vi.fn().mockResolvedValue({ nodes: [], edges: [], stats: { node_count: 0, edge_count: 0 } }),
+    getMCPTools: vi.fn().mockResolvedValue({ builtin_tools: [], external_servers: [] }),
+    getLatestEvalReport: vi.fn().mockResolvedValue({ available: false, report: null }),
     sendMessage: vi.fn(),
   },
   getStoredAccessKey: vi.fn().mockReturnValue(''),
@@ -249,5 +252,43 @@ describe('用户与记忆管理交互', () => {
     vi.mocked(api.getMemoryStats).mockRejectedValueOnce(new Error('网络错误'))
     await useStore.getState().loadMemoryStats()
     expect(useStore.getState().error).toBeTruthy()
+  })
+
+  it('应处理 v3 DAG 节点事件、记忆演化通知、主题切换与停止生成', async () => {
+    const { api } = await import('../api')
+    const mockStream = (async function* (): AsyncGenerator<SSEEvent> {
+      yield { type: 'node_start', node: 'rag_retrieval', label: '3-Way GraphRAG 检索' }
+      yield {
+        type: 'node_end',
+        node: 'rag_retrieval',
+        label: '3-Way GraphRAG 检索',
+        duration_ms: 42,
+        summary: '2 条记忆 · 3 条图谱关系',
+      }
+      yield { type: 'token', text: '已更新你的城市信息' }
+      yield {
+        type: 'memory_evolution',
+        evolutions: [{ action: 'SUPERSEDE', memory_id: 'm2', superseded_id: 'm1', content: '杭州' }],
+        triples_added: 2,
+      }
+      yield { type: 'done', conversation_id: 'conv-1' }
+    })()
+    vi.mocked(api.sendMessage).mockReturnValueOnce(mockStream)
+
+    const initialTheme = useStore.getState().theme
+    useStore.getState().toggleTheme()
+    expect(useStore.getState().theme).not.toBe(initialTheme)
+    useStore.getState().toggleTheme()
+
+    const gen = useStore.getState().sendMessage('我搬到杭州工作了')
+    while (!(await gen.next()).done) {
+      /* consume */
+    }
+
+    expect(useStore.getState().evolutionNotice).toContain('记忆冲突演化 1 条')
+    expect(useStore.getState().evolutionNotice).toContain('知识图谱新增 2 条关系')
+
+    useStore.getState().stopGeneration()
+    expect(useStore.getState().isLoading).toBe(false)
   })
 })

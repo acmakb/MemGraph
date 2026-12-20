@@ -1,12 +1,11 @@
 """MemGraph Model Context Protocol (MCP) Server.
 
 Run:
-    python backend/mcp_server.py
+    uv run python backend/mcp_server.py
 
-Exposes MemGraph's long-term cognitive memory, user profile, persistent todos,
-pending HITL reviews, and conversation summaries through standardized MCP Tools
-and Resources backed by the exact same PostgreSQL + Redis + Qdrant storage layer
-as the FastAPI backend.
+Exposes MemGraph's long-term cognitive memory, GraphRAG knowledge graph,
+structured user profile, persistent todos, pending HITL reviews, and conversation
+summaries through standardized MCP Tools & Resources.
 """
 
 from __future__ import annotations
@@ -23,6 +22,7 @@ sys.path.insert(0, os.path.abspath(os.path.dirname(__file__)))
 
 from conversation_store import ConversationStore  # noqa: E402
 from database import DatabaseManager  # noqa: E402
+from knowledge_graph import KnowledgeGraphStore, extract_triples_rule_based  # noqa: E402
 from memory_manager import MemoryCategory, MemoryManager  # noqa: E402
 from redis_backend import RedisCache  # noqa: E402
 from todo_store import TodoStore  # noqa: E402
@@ -42,6 +42,7 @@ mcp = _MCPServer("memgraph-memory")
 _db = DatabaseManager()
 _cache = RedisCache()
 _memory_manager = MemoryManager(db=_db)
+_knowledge_graph = KnowledgeGraphStore(db=_db)
 _conversation_store = ConversationStore(db=_db, cache=_cache)
 _profile_manager = ProfileManager(db=_db, cache=_cache)
 _working_memory_store = WorkingMemoryStore(db=_db, cache=_cache)
@@ -53,14 +54,16 @@ def search_memory(
     user_id: str,
     query: str,
     limit: int = 5,
-    mode: str = "hybrid_rerank",
+    mode: str = "hybrid_rerank_cutoff",
 ) -> List[Dict[str, Any]]:
-    """Search a user's long-term memories with Hybrid BM25 + Qdrant Vector + RRF + Rerank."""
+    """Search long-term memories with 3-Way Hybrid RAG (BM25 + Qdrant + 2-Hop Knowledge Graph)."""
+    g = _knowledge_graph.search_graph_context(user_id, query, max_hops=2, limit=8)
     results = _memory_manager.search_memories_explained(
         user_id=user_id,
         query=query,
         limit=max(1, min(limit, 20)),
         mode=mode,
+        graph_memory_ids=g.get("linked_memory_ids", []),
     )
     return [
         {
@@ -79,20 +82,45 @@ def search_memory(
 
 
 @mcp.tool()
+def query_knowledge_graph(user_id: str, query: str, max_hops: int = 2) -> Dict[str, Any]:
+    """Run multi-hop entity-relation traversal on the user's MemGraph Knowledge Graph."""
+    return _knowledge_graph.search_graph_context(
+        user_id=user_id,
+        query=query,
+        max_hops=max(1, min(max_hops, 3)),
+        limit=12,
+    )
+
+
+@mcp.tool()
+def get_memory_graph(user_id: str, limit_nodes: int = 80) -> Dict[str, Any]:
+    """Export the user's entity-relation graph (nodes, edges, stats)."""
+    return _knowledge_graph.get_user_graph(user_id=user_id, limit_nodes=limit_nodes)
+
+
+@mcp.tool()
 def add_memory(
     user_id: str,
     content: str,
     category: str = "fact",
     importance: Optional[float] = None,
 ) -> Dict[str, Any]:
-    """Persist a new long-term memory entry into PostgreSQL and Qdrant."""
-    mem = _memory_manager.add_memory(
+    """Persist a new long-term memory with contradiction evolution & automatic graph triple extraction."""
+    mem, action, superseded_id = _memory_manager.reconcile_and_store_memory(
         user_id=user_id,
         content=content,
         category=MemoryCategory.from_string(category),
         importance=importance,
+        knowledge_graph=_knowledge_graph,
     )
-    return mem.to_dict()
+    triples = extract_triples_rule_based(content)
+    if triples:
+        _knowledge_graph.upsert_triples(user_id, triples, source_memory_id=mem.id)
+    return {
+        **mem.to_dict(),
+        "evolution_action": action,
+        "superseded_memory_id": superseded_id,
+    }
 
 
 @mcp.tool()
@@ -181,6 +209,12 @@ def profile_resource(user_id: str) -> str:
 def working_memory_resource(user_id: str) -> str:
     """MCP Resource exposing the user's cross-session working memory."""
     return json.dumps(_working_memory_store.load(user_id), ensure_ascii=False, indent=2)
+
+
+@mcp.resource("memgraph://graph/{user_id}")
+def graph_resource(user_id: str) -> str:
+    """MCP Resource exposing the user's entity-relation Knowledge Graph JSON."""
+    return json.dumps(_knowledge_graph.get_user_graph(user_id), ensure_ascii=False, indent=2)
 
 
 if __name__ == "__main__":

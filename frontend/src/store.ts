@@ -1,6 +1,7 @@
 import { create } from 'zustand'
 import type {
   Conversation,
+  DAGNodeProgress,
   MemoryStats,
   Message,
   ModelConfig,
@@ -16,14 +17,33 @@ function nextMsgId(): string {
   return `msg_${Date.now()}_${++_msgIdCounter}`
 }
 
+let _activeAbortController: AbortController | null = null
+
+const THEME_STORAGE = 'memgraph_theme'
+function readInitialTheme(): 'light' | 'dark' {
+  try {
+    const saved = localStorage.getItem(THEME_STORAGE)
+    if (saved === 'dark' || saved === 'light') {
+      document.documentElement.dataset.theme = saved
+      return saved
+    }
+  } catch {
+    /* ignore in non-browser env */
+  }
+  return 'light'
+}
+
 interface AppState {
   userId: string
+  theme: 'light' | 'dark'
   conversations: Conversation[]
   currentConvId: string | null
   messages: Message[]
   users: UserInfo[]
   memoryStats: MemoryStats | null
   pendingReviews: PendingReview[]
+  dagSteps: DAGNodeProgress[]
+  evolutionNotice: string | null
   modelConfig: ModelConfig | null
   promptConfig: PromptConfig | null
   isLoading: boolean
@@ -35,8 +55,10 @@ interface AppState {
   lastFailedMessage: { content: string; imageData?: string } | null
 
   setUserId: (id: string) => void
+  toggleTheme: () => void
   setSearchQuery: (q: string) => void
   setStatusText: (t: string) => void
+  dismissEvolutionNotice: () => void
 
   loadConversations: () => Promise<void>
   loadConversation: (convId: string) => Promise<void>
@@ -69,18 +91,22 @@ interface AppState {
   checkAuth: () => Promise<void>
   setAuthKeys: (accessKey: string, adminKey: string) => void
 
+  stopGeneration: () => void
   sendMessage: (content: string, imageData?: string) => AsyncGenerator<void>
   retryLastMessage: () => AsyncGenerator<void>
 }
 
 export const useStore = create<AppState>((set, get) => ({
   userId: 'default_user',
+  theme: readInitialTheme(),
   conversations: [],
   currentConvId: null,
   messages: [],
   users: [],
   memoryStats: null,
   pendingReviews: [],
+  dagSteps: [],
+  evolutionNotice: null,
   modelConfig: null,
   promptConfig: null,
   isLoading: false,
@@ -92,8 +118,20 @@ export const useStore = create<AppState>((set, get) => ({
   lastFailedMessage: null,
 
   setUserId: (id) => set({ userId: id }),
+  toggleTheme: () =>
+    set((s) => {
+      const next = s.theme === 'light' ? 'dark' : 'light'
+      try {
+        localStorage.setItem(THEME_STORAGE, next)
+        document.documentElement.dataset.theme = next
+      } catch {
+        /* ignore */
+      }
+      return { theme: next }
+    }),
   setSearchQuery: (q) => set({ searchQuery: q }),
   setStatusText: (t) => set({ statusText: t }),
+  dismissEvolutionNotice: () => set({ evolutionNotice: null }),
 
   loadConversations: async () => {
     const { userId } = get()
@@ -165,6 +203,8 @@ export const useStore = create<AppState>((set, get) => ({
       conversations: [],
       currentConvId: null,
       pendingReviews: [],
+      dagSteps: [],
+      evolutionNotice: null,
     })
     await get().loadConversations()
     const { currentConvId } = get()
@@ -190,7 +230,7 @@ export const useStore = create<AppState>((set, get) => ({
       const data = await api.getPendingReviews(userId)
       set({ pendingReviews: data.reviews || [] })
     } catch {
-      /* ignore transient fetch failure */
+      /* ignore */
     }
   },
 
@@ -205,7 +245,7 @@ export const useStore = create<AppState>((set, get) => ({
   clearMemories: async () => {
     const { userId } = get()
     await api.clearMemories(userId)
-    set({ pendingReviews: [] })
+    set({ pendingReviews: [], evolutionNotice: null })
     await Promise.all([get().loadMemoryStats(), get().loadUsers()])
   },
 
@@ -271,11 +311,22 @@ export const useStore = create<AppState>((set, get) => ({
     set({ isAuthenticated: true })
   },
 
+  stopGeneration: () => {
+    if (_activeAbortController) {
+      _activeAbortController.abort()
+      _activeAbortController = null
+    }
+    set({ isLoading: false, statusText: '', dagSteps: [] })
+  },
+
   sendMessage: async function* (content, imageData) {
     const { userId, currentConvId, messages } = get()
+    _activeAbortController = new AbortController()
     set({
       isLoading: true,
-      statusText: '正在启动多 Agent 工作流...',
+      statusText: '正在启动 LangGraph v3 并行工作流...',
+      dagSteps: [],
+      evolutionNotice: null,
       error: null,
       lastFailedMessage: { content, imageData },
     })
@@ -314,21 +365,59 @@ export const useStore = create<AppState>((set, get) => ({
     }
 
     try {
-      const stream = api.sendMessage(userId, content, currentConvId, messages, imageData)
+      const stream = api.sendMessage(
+        userId,
+        content,
+        currentConvId,
+        messages,
+        imageData,
+        _activeAbortController.signal
+      )
       for await (const event of stream) {
         if (event.type === 'status') {
           set({ statusText: event.text || '' })
+        } else if (event.type === 'node_start' && event.node) {
+          set((s) => {
+            const exists = s.dagSteps.some((d) => d.node === event.node)
+            if (exists) {
+              return {
+                dagSteps: s.dagSteps.map((d) =>
+                  d.node === event.node ? { ...d, status: 'running' as const } : d
+                ),
+              }
+            }
+            return {
+              dagSteps: [
+                ...s.dagSteps,
+                { node: event.node!, label: event.label || event.node!, status: 'running' },
+              ],
+            }
+          })
+        } else if (event.type === 'node_end' && event.node) {
+          set((s) => ({
+            dagSteps: s.dagSteps.map((d) =>
+              d.node === event.node
+                ? {
+                    ...d,
+                    status: 'done' as const,
+                    duration_ms: event.duration_ms,
+                    summary: event.summary,
+                  }
+                : d
+            ),
+          }))
         } else if (event.type === 'tool_call') {
           const call: ToolCallRecord = {
             name: event.name || 'tool',
             args: event.args || {},
             status: 'running',
+            step: event.step,
           }
           assistantMsg = {
             ...assistantMsg,
             toolCalls: [...(assistantMsg.toolCalls || []), call],
           }
-          upsertAssistant(true, `正在调用工具 ${call.name}...`)
+          upsertAssistant(true, `ReAct 第 ${event.step || 1} 轮 · 调用 ${call.name}...`)
         } else if (event.type === 'tool_result') {
           const calls = [...(assistantMsg.toolCalls || [])]
           const matchIdx = calls.findIndex((c) => c.name === event.name && c.status === 'running')
@@ -338,14 +427,15 @@ export const useStore = create<AppState>((set, get) => ({
             result: event.result,
             status: event.status || 'ok',
             duration_ms: event.duration_ms,
+            step: event.step,
           }
           if (matchIdx >= 0) calls[matchIdx] = completed
           else calls.push(completed)
           assistantMsg = { ...assistantMsg, toolCalls: calls }
-          upsertAssistant(true, '工具执行完成，正在组织回复...')
+          upsertAssistant(true, '工具返回结果，继续推理...')
         } else if (event.type === 'token') {
           assistantMsg = { ...assistantMsg, content: assistantMsg.content + (event.text || '') }
-          upsertAssistant(false, '')
+          upsertAssistant(true, '流式输出中...')
         } else if (event.type === 'reply') {
           const finalContent = event.text || assistantMsg.content
           assistantMsg = { ...assistantMsg, content: finalContent }
@@ -364,11 +454,22 @@ export const useStore = create<AppState>((set, get) => ({
             const fresh = event.reviews!.filter((r) => !existingIds.has(r.id))
             return { pendingReviews: [...fresh, ...s.pendingReviews] }
           })
+        } else if (event.type === 'memory_evolution') {
+          const parts: string[] = []
+          if (event.evolutions && event.evolutions.length > 0) {
+            parts.push(`记忆冲突演化 ${event.evolutions.length} 条`)
+          }
+          if (event.triples_added && event.triples_added > 0) {
+            parts.push(`知识图谱新增 ${event.triples_added} 条关系`)
+          }
+          if (parts.length > 0) {
+            set({ evolutionNotice: parts.join(' · ') })
+          }
         } else if (event.type === 'done') {
           if (event.conversation_id && !currentConvId) {
             set({ currentConvId: event.conversation_id })
           }
-          set({ isLoading: false, statusText: '' })
+          set({ isLoading: false, statusText: '', dagSteps: [] })
           get().loadConversations()
           get().loadMemoryStats()
           if (!receivedReviewsInStream) {
@@ -376,19 +477,31 @@ export const useStore = create<AppState>((set, get) => ({
           }
           yield
         } else if (event.type === 'error') {
-          set({ isLoading: false, statusText: '' })
+          set({ isLoading: false, statusText: '', dagSteps: [] })
           throw new Error(event.text || 'Unknown error')
         }
       }
     } catch (e) {
-      const errMsg: Message = {
-        id: assistantMsgId,
-        role: 'assistant',
-        content: `抱歉，处理请求时出现异常：${e instanceof Error ? e.message : '未知错误'}`,
+      const isAbort = e instanceof DOMException && e.name === 'AbortError'
+      if (isAbort) {
+        if (assistantAdded && !assistantMsg.content) {
+          assistantMsg = { ...assistantMsg, content: '（已手动中止生成）' }
+          upsertAssistant(false, '')
+        } else {
+          set({ isLoading: false, statusText: '', dagSteps: [] })
+        }
+      } else {
+        const errMsg: Message = {
+          id: assistantMsgId,
+          role: 'assistant',
+          content: `抱歉，处理请求时出现异常：${e instanceof Error ? e.message : '未知错误'}`,
+        }
+        assistantMsg = errMsg
+        upsertAssistant(false, '')
+        set({ error: e instanceof Error ? e.message : '未知错误', dagSteps: [] })
       }
-      assistantMsg = errMsg
-      upsertAssistant(false, '')
-      set({ error: e instanceof Error ? e.message : '未知错误' })
+    } finally {
+      _activeAbortController = null
     }
   },
 

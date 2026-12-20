@@ -167,3 +167,65 @@ class TestConfigValidationAndRateLimit:
         with patch("server._chat_limiter.is_allowed", return_value=False):
             r = client.post("/api/chat/u1", json={"message": "hello"})
             assert r.status_code == 429
+
+
+class TestV3GraphMCPCheckpointsAndEvalAPI:
+    def test_graph_mcp_history_checkpoints_and_eval(self, client):
+        import server
+
+        kg = server._app_state["knowledge_graph"]
+        kg.upsert_triples(
+            user_id="graph_u",
+            triples=[
+                {
+                    "source": "用户",
+                    "source_type": "user",
+                    "relation": "就读于",
+                    "target": "南京大学",
+                    "target_type": "organization",
+                }
+            ],
+        )
+
+        g = client.get("/api/graph/graph_u")
+        assert g.status_code == 200
+        assert g.json()["stats"]["node_count"] == 2
+
+        gq = client.post("/api/graph/graph_u/query", json={"query": "南京大学", "max_hops": 2})
+        assert gq.status_code == 200
+        assert len(gq.json()["triples"]) >= 1
+
+        hist = client.get("/api/memory/graph_u/history")
+        assert hist.status_code == 200
+        assert isinstance(hist.json()["superseded"], list)
+
+        tools_res = client.get("/api/mcp/tools?user_id=graph_u")
+        assert tools_res.status_code == 200
+        tool_names = [t["name"] for t in tools_res.json()["builtin_tools"]]
+        assert "query_knowledge_graph" in tool_names
+
+        reg = client.post(
+            "/api/mcp/servers",
+            json={
+                "name": "demo_srv",
+                "transport": "streamable_http",
+                "endpoint": "http://127.0.0.1:9999/mcp",
+                "enabled": False,
+            },
+        )
+        assert reg.status_code == 200
+        assert reg.json()["server"]["name"] == "demo_srv"
+
+        rm = client.delete("/api/mcp/servers/demo_srv")
+        assert rm.status_code == 200
+
+        cp = client.get("/api/checkpoints/nonexistent_thread")
+        assert cp.status_code == 200
+        assert cp.json()["backend"] in ("memory", "postgres")
+
+        ev = client.get("/api/eval/latest")
+        assert ev.status_code == 200
+        assert "available" in ev.json()
+
+        health = client.get("/api/health").json()
+        assert "checkpointer" in health["storage"]
