@@ -7,7 +7,7 @@ langsmith>=0.1.0
 # Backend Web & Streaming
 fastapi>=0.115.0
 uvicorn>=0.30.0
-python-multipart>=0.0.9
+python-multipart>=0.0.34
 sse-starlette>=2.0.0
 python-dotenv>=1.0.0
 pydantic>=2.7.0
