@@ -5,7 +5,7 @@ description = "LangGraph + GraphRAG Long-Term Memory Multi-Agent Personal Assist
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
-    "fastapi>=0.115.0",
+    "fastapi>=0.168.4",
     "jieba>=0.42.1",
     "langchain-core>=0.3.0",
     "langchain-openai>=0.3.0",
